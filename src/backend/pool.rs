@@ -313,8 +313,10 @@ impl BackendPool {
             let is_healthy = if total_members == 0 {
                 true
             } else {
-                let ratio = unhealthy_members as f32 / total_members as f32;
-                ratio < group.unhealthy_ratio
+                let unhealthy_ratio = unhealthy_members as f32 / total_members as f32;
+                // If the fraction of unhealthy members is LESS than the threshold, the group is still healthy.
+                // e.g. If threshold is 1.0 (100%), the group is healthy as long as unhealthy_ratio < 1.0.
+                unhealthy_ratio < group.unhealthy_ratio
             };
             snapshot.insert(group.name.clone(), (is_healthy, group.hooks.clone()));
         }
@@ -592,10 +594,8 @@ impl BackendPool {
             if status.consecutive_successes >= hp.recover_threshold {
                 if was_unhealthy {
                     if let Some(tx) = &hp.hook_tx {
-                        let _ = tx.send(crate::hook::HookEvent::BackendRecovered(
-                            hp.info_name.to_string(),
-                            hp.hooks.as_ref().clone(),
-                        ));
+                        let ts = chrono::Utc::now().timestamp();
+                        let _ = tx.send(crate::hook::HookEvent::BackendRecovered(hp.info_name.to_string(), hp.hooks.as_ref().clone(), ts));
                     }
                 }
                 status.healthy = true;
@@ -638,10 +638,8 @@ impl BackendPool {
             if status.consecutive_failures >= hp.unhealthy_threshold {
                 if was_healthy {
                     if let Some(tx) = &hp.hook_tx {
-                        let _ = tx.send(crate::hook::HookEvent::BackendFailed(
-                            hp.info_name.to_string(),
-                            hp.hooks.as_ref().clone(),
-                        ));
+                        let ts = chrono::Utc::now().timestamp();
+                        let _ = tx.send(crate::hook::HookEvent::BackendFailed(hp.info_name.to_string(), hp.hooks.as_ref().clone(), ts));
                     }
                 }
                 status.healthy = false;

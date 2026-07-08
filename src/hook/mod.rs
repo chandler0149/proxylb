@@ -8,19 +8,28 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, Clone)]
 pub enum HookEvent {
-    BackendFailed(String, Vec<String>),
-    BackendRecovered(String, Vec<String>),
-    GroupFailed(String, Vec<String>),
-    GroupRecovered(String, Vec<String>),
+    BackendFailed(String, Vec<String>, i64),
+    BackendRecovered(String, Vec<String>, i64),
+    GroupFailed(String, Vec<String>, i64),
+    GroupRecovered(String, Vec<String>, i64),
 }
 
 impl HookEvent {
     pub fn description(&self) -> String {
         match self {
-            HookEvent::BackendFailed(name, _) => format!("Backend {} fails", name),
-            HookEvent::BackendRecovered(name, _) => format!("Backend {} recovers", name),
-            HookEvent::GroupFailed(name, _) => format!("Group {} fails", name),
-            HookEvent::GroupRecovered(name, _) => format!("Group {} recovers", name),
+            HookEvent::BackendFailed(name, _, _) => format!("Backend {} fails", name),
+            HookEvent::BackendRecovered(name, _, _) => format!("Backend {} recovers", name),
+            HookEvent::GroupFailed(name, _, _) => format!("Group {} fails", name),
+            HookEvent::GroupRecovered(name, _, _) => format!("Group {} recovers", name),
+        }
+    }
+
+    pub fn timestamp(&self) -> i64 {
+        match self {
+            HookEvent::BackendFailed(_, _, ts) => *ts,
+            HookEvent::BackendRecovered(_, _, ts) => *ts,
+            HookEvent::GroupFailed(_, _, ts) => *ts,
+            HookEvent::GroupRecovered(_, _, ts) => *ts,
         }
     }
 }
@@ -82,10 +91,10 @@ impl HookManager {
 
     async fn dispatch(&self, event: &HookEvent) {
         let hooks_to_run = match event {
-            HookEvent::BackendFailed(_, hooks) => hooks,
-            HookEvent::BackendRecovered(_, hooks) => hooks,
-            HookEvent::GroupFailed(_, hooks) => hooks,
-            HookEvent::GroupRecovered(_, hooks) => hooks,
+            HookEvent::BackendFailed(_, hooks, _) => hooks,
+            HookEvent::BackendRecovered(_, hooks, _) => hooks,
+            HookEvent::GroupFailed(_, hooks, _) => hooks,
+            HookEvent::GroupRecovered(_, hooks, _) => hooks,
         };
         let mut unique_hooks = hooks_to_run.clone();
         unique_hooks.sort();
@@ -100,18 +109,14 @@ impl HookManager {
     async fn check_groups(&mut self) {
         let current_groups = self.pool.get_groups_snapshot().await;
         for (group_name, (is_healthy, hooks)) in current_groups {
-            let prev_healthy = self
-                .group_healthy_state
-                .get(&group_name)
-                .copied()
-                .unwrap_or(true);
+            let prev_healthy = self.group_healthy_state.get(&group_name).copied().unwrap_or(true);
             if prev_healthy != is_healthy {
-                self.group_healthy_state
-                    .insert(group_name.clone(), is_healthy);
+                self.group_healthy_state.insert(group_name.clone(), is_healthy);
+                let ts = chrono::Utc::now().timestamp();
                 let event = if is_healthy {
-                    HookEvent::GroupRecovered(group_name.clone(), hooks)
+                    HookEvent::GroupRecovered(group_name.clone(), hooks, ts)
                 } else {
-                    HookEvent::GroupFailed(group_name.clone(), hooks)
+                    HookEvent::GroupFailed(group_name.clone(), hooks, ts)
                 };
                 self.dispatch(&event).await;
             }
