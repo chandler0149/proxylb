@@ -2303,6 +2303,7 @@ dependencies = [
  "parking_lot",
  "rand 0.10.2",
  "rcgen",
+ "regex",
  "rusqlite",
  "rust-embed",
  "rustc-hash",

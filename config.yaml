@@ -196,8 +196,8 @@ groups:
     unhealthy_ratio: 0.8
     hooks: ["notify_script"]
     members:
-      - "us-east-1"
-      - "us-west-1"
+      # Dynamically map all backends that start with 'us-'
+      - regex: "^us-.*"
 
   # Consistent Hashing Strategy: Routes traffic for the same domain to the same node.
   # Best for websites that require sticky sessions or to maximize CDN cache hits.

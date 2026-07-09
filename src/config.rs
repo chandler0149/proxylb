@@ -151,17 +151,26 @@ impl Default for GroupStrategy {
 pub enum GroupMemberConfig {
     String(String),
     Struct {
-        name: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        regex: Option<String>,
         #[serde(default = "default_weight")]
         weight: u32,
     },
 }
 
 impl GroupMemberConfig {
-    pub fn name(&self) -> &str {
+    pub fn name(&self) -> Option<&str> {
         match self {
-            Self::String(s) => s,
-            Self::Struct { name, .. } => name,
+            Self::String(s) => Some(s),
+            Self::Struct { name, .. } => name.as_deref(),
+        }
+    }
+    pub fn regex(&self) -> Option<&str> {
+        match self {
+            Self::String(_) => None,
+            Self::Struct { regex, .. } => regex.as_deref(),
         }
     }
     pub fn weight(&self) -> u32 {
@@ -580,13 +589,14 @@ impl Config {
 
         for group in &self.groups {
             for member in &group.members {
-                let member_name = member.name();
-                if !backend_names.contains(member_name) && !group_names.contains(member_name) {
-                    anyhow::bail!(
-                        "group '{}' refers to non-existent member '{}' (must be a backend or group name)",
-                        group.name,
-                        member_name
-                    );
+                if let Some(member_name) = member.name() {
+                    if !backend_names.contains(member_name) && !group_names.contains(member_name) {
+                        anyhow::bail!(
+                            "group '{}' refers to non-existent member '{}' (must be a backend or group name)",
+                            group.name,
+                            member_name
+                        );
+                    }
                 }
             }
         }
@@ -611,16 +621,17 @@ impl Config {
                 state.insert(current, 1);
                 if let Some(members) = group_map.get(current) {
                     for m in *members {
-                        let m_name = m.name();
-                        if group_names.contains(m_name) {
-                            let s = *state.get(m_name).unwrap_or(&0);
-                            if s == 1 {
-                                anyhow::bail!(
-                                    "cycle detected in group hierarchy involving '{}'",
-                                    m_name
-                                );
-                            } else if s == 0 {
-                                dfs(m_name, group_map, group_names, state)?;
+                        if let Some(m_name) = m.name() {
+                            if group_names.contains(m_name) {
+                                let s = *state.get(m_name).unwrap_or(&0);
+                                if s == 1 {
+                                    anyhow::bail!(
+                                        "cycle detected in group hierarchy involving '{}'",
+                                        m_name
+                                    );
+                                } else if s == 0 {
+                                    dfs(m_name, group_map, group_names, state)?;
+                                }
                             }
                         }
                     }

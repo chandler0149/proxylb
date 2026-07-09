@@ -263,37 +263,53 @@ body {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
   gap: 1.5rem;
+  align-items: start;
 }
 
 .inbound-card {
   background: var(--bg-card);
   backdrop-filter: blur(16px);
   border: 1px solid var(--border-subtle);
-  border-radius: 16px;
-  padding: 1.5rem;
+  border-radius: 12px;
+  padding: 1rem;
   box-shadow: var(--shadow-glow);
-  transition: all 0.3s;
+  transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+}
+
+.inbound-card.collapsed {
+  gap: 0;
+}
+
+.inbound-card.expanded {
+  gap: 0.8rem;
 }
 
 .inbound-card:hover {
-  transform: translateY(-4px);
   border-color: rgba(0, 176, 255, 0.3);
-  box-shadow: 0 16px 48px 0 rgba(0, 176, 255, 0.15);
+  box-shadow: 0 4px 20px 0 rgba(0, 176, 255, 0.1);
+  position: relative;
+  z-index: 10;
 }
 
 .inbound-header {
   display: flex;
   justify-content: space-between;
-  align-items: center;
+  align-items: flex-start;
+  gap: 12px;
 }
 
 .inbound-title {
-  font-size: 1.1rem;
+  font-size: 1.15rem;
   font-weight: 700;
   color: var(--text-primary);
+}
+
+.inbound-address {
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  font-family: var(--font-mono);
 }
 
 .inbound-badge {
@@ -444,19 +460,34 @@ body {
   transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
   display: flex;
   flex-direction: column;
+}
+
+.card.collapsed {
+  gap: 0;
+  padding-bottom: 1rem; /* Handled by inline style mostly, but keep default */
+}
+
+.card.expanded {
   gap: 0.8rem;
 }
 
 .card:hover {
-  transform: translateY(-4px);
   border-color: rgba(0, 176, 255, 0.3);
-  box-shadow: 0 16px 48px 0 rgba(0, 176, 255, 0.15);
+  box-shadow: 0 4px 20px 0 rgba(0, 176, 255, 0.1);
+  position: relative;
+  z-index: 10;
 }
 
 .card-header {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
+  gap: 12px;
+}
+
+.card-header > div:first-child {
+  flex: 1;
+  min-width: 0;
 }
 
 .card-name {
@@ -468,6 +499,43 @@ body {
   gap: 8px;
 }
 
+.truncate-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* Custom Tooltip */
+[data-tooltip] {
+  position: relative;
+}
+
+[data-tooltip]:hover::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  transform: translateY(-8px);
+  background: rgba(0, 0, 0, 0.9);
+  color: #fff;
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-size: 0.85rem;
+  white-space: nowrap;
+  z-index: 100;
+  pointer-events: none;
+  box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+  animation: tooltip-fade 0.2s ease-out forwards;
+  border: 1px solid var(--border-subtle);
+}
+
+@keyframes tooltip-fade {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(-8px); }
+}
+
 .card-group-tag {
   font-size: 0.75rem;
   font-weight: 500;
@@ -476,6 +544,7 @@ body {
   background: rgba(255, 255, 255, 0.06);
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
 }
 
 .card-address {
@@ -483,6 +552,9 @@ body {
   font-size: 0.8rem;
   font-family: var(--font-mono);
   margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .status-badge {
@@ -535,13 +607,17 @@ body {
   background: var(--text-secondary);
 }
 
-/* Toggle Switch */
+/* Toggles & Buttons (Enhance Touch Targets) */
 .toggle-switch {
   position: relative;
   display: inline-block;
-  width: 38px;
-  height: 20px;
-  margin-left: 8px;
+  width: 44px;
+  height: 24px;
+  min-width: 44px; /* Touch target minimum */
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .toggle-switch input {
@@ -553,26 +629,26 @@ body {
 .slider {
   position: absolute;
   cursor: pointer;
-  top: 0;
+  top: 10px;
   left: 0;
   right: 0;
-  bottom: 0;
+  bottom: 10px;
   background-color: rgba(255, 255, 255, 0.1);
   transition: .3s;
-  border-radius: 20px;
-  border: 1px solid var(--border-subtle);
+  border-radius: 24px;
 }
 
 .slider:before {
   position: absolute;
   content: "";
-  height: 12px;
-  width: 12px;
+  height: 18px;
+  width: 18px;
   left: 3px;
   bottom: 3px;
-  background-color: var(--text-secondary);
+  background-color: var(--text-primary);
   transition: .3s;
   border-radius: 50%;
+  box-shadow: 0 2px 4px rgba(0,0,0,0.3);
 }
 
 input:checked + .slider {
@@ -754,14 +830,20 @@ input:checked + .slider:before {
   border: 1px solid var(--border-subtle);
   border-radius: 12px;
   padding: 1rem;
-  box-shadow: var(--shadow-glow);
-  backdrop-filter: blur(12px);
+  margin-bottom: 0.5rem;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
   transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.tree-group-card.group-disabled {
+  opacity: 0.5;
 }
 
 .tree-group-card:hover {
   border-color: rgba(0, 176, 255, 0.4);
-  box-shadow: 0 0 30px rgba(0, 176, 255, 0.1);
+  box-shadow: 0 0 20px rgba(0, 176, 255, 0.1);
+  position: relative;
+  z-index: 10;
 }
 
 .tree-group-header {
@@ -797,14 +879,16 @@ input:checked + .slider:before {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
   gap: 1.5rem;
+  align-items: start;
 }
 
 /* Standalone Backends and Groups Views Grid */
-.backends-grid {
+.cards-grid, .inbounds-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 1.5rem;
   margin-top: 1rem;
+  align-items: start;
 }
 
 .groups-grid {
@@ -844,7 +928,8 @@ input:checked + .slider:before {
 @media (max-width: 600px) {
   body { padding: 1.5rem 1rem; }
   .tree-group-children, .backends-grid { grid-template-columns: 1fr; gap: 0.5rem; }
-  .traffic-row { grid-template-columns: repeat(2, 1fr); }
-  .tree-group-card { padding: 0.5rem; }
-  .card { padding: 0.5rem; }
+  .traffic-row, .pool-row { grid-template-columns: 1fr; gap: 0.5rem; }
+  .tree-group-card, .card { padding: 0.8rem; }
+  .metric-value { font-size: 1rem; }
+  .history-table th, .history-table td { padding: 0.5rem; font-size: 0.8rem; }
 }

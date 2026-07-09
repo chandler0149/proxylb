@@ -76,6 +76,7 @@ pub enum TreeItem {
     #[serde(rename = "group")]
     Group {
         name: String,
+        enabled: bool,
         strategy: String,
         members: Vec<TreeItem>,
     },
@@ -138,6 +139,7 @@ impl BackendPool {
         hook_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::hook::HookEvent>>,
     ) -> anyhow::Result<Self> {
         let mut persisted_states = std::collections::HashMap::new();
+        let mut group_states = std::collections::HashMap::new();
 
         let mut db_conn = None;
         if let Some(ref path) = db_path {
@@ -158,6 +160,19 @@ impl BackendPool {
                 }) {
                     for row in rows.flatten() {
                         persisted_states.insert(row.0, row.1);
+                    }
+                }
+            }
+            let _ = conn.execute(
+                "CREATE TABLE IF NOT EXISTS group_state (name TEXT PRIMARY KEY, enabled INTEGER)",
+                [],
+            );
+            if let Ok(mut stmt) = conn.prepare("SELECT name, enabled FROM group_state") {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)? != 0))
+                }) {
+                    for row in rows.flatten() {
+                        group_states.insert(row.0, row.1);
                     }
                 }
             }
@@ -202,8 +217,15 @@ impl BackendPool {
             ));
         }
 
+        let mut dynamic_group_configs = group_configs.to_vec();
+        for gc in &mut dynamic_group_configs {
+            if let Some(&enabled) = group_states.get(&gc.name) {
+                gc.enabled = enabled;
+            }
+        }
+
         let (groups, failover_order) =
-            build_groups_and_failover_order(&entries, group_configs, failover_order_cfg);
+            build_groups_and_failover_order(&entries, &dynamic_group_configs, failover_order_cfg);
 
         let (cached_subgroups, cached_unhealthy) =
             calculate_candidates(&entries, &groups, &failover_order);
@@ -358,6 +380,7 @@ impl BackendPool {
         hook_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::hook::HookEvent>>,
     ) -> anyhow::Result<(usize, usize, usize)> {
         let mut persisted_states = std::collections::HashMap::new();
+        let mut group_states = std::collections::HashMap::new();
         if let Some(ref path) = self.db_path {
             if let Ok(conn) = rusqlite::Connection::open(path) {
                 if let Ok(mut stmt) = conn.prepare("SELECT name, enabled FROM backend_state") {
@@ -366,6 +389,15 @@ impl BackendPool {
                     }) {
                         for row in rows.flatten() {
                             persisted_states.insert(row.0, row.1);
+                        }
+                    }
+                }
+                if let Ok(mut stmt) = conn.prepare("SELECT name, enabled FROM group_state") {
+                    if let Ok(rows) = stmt.query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)? != 0))
+                    }) {
+                        for row in rows.flatten() {
+                            group_states.insert(row.0, row.1);
                         }
                     }
                 }
@@ -465,8 +497,15 @@ impl BackendPool {
             old_entry.cancel.cancel();
         }
 
+        let mut dynamic_group_configs = group_configs.to_vec();
+        for gc in &mut dynamic_group_configs {
+            if let Some(&enabled) = group_states.get(&gc.name) {
+                gc.enabled = enabled;
+            }
+        }
+
         let (groups, failover_order) =
-            build_groups_and_failover_order(&new_entries, group_configs, failover_order_cfg);
+            build_groups_and_failover_order(&new_entries, &dynamic_group_configs, failover_order_cfg);
 
         let (cached_subgroups, cached_unhealthy) =
             calculate_candidates(&new_entries, &groups, &failover_order);
@@ -718,6 +757,51 @@ impl BackendPool {
         Ok(found)
     }
 
+    pub async fn set_group_enabled(&self, name: &str, enabled: bool) -> anyhow::Result<bool> {
+        let mut guard = self.inner.write().await;
+        let mut found = false;
+        let mut changed = false;
+        
+        for group in &mut guard.groups {
+            if group.name == name {
+                found = true;
+                if group.enabled == enabled {
+                    break;
+                }
+                
+                group.enabled = enabled;
+                changed = true;
+                
+                let name_clone = name.to_string();
+                let db_path_clone = self.db_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Some(path) = db_path_clone {
+                        if let Ok(conn) = rusqlite::Connection::open(&path) {
+                            let _ = conn.execute(
+                                "CREATE TABLE IF NOT EXISTS group_state (name TEXT PRIMARY KEY, enabled INTEGER)",
+                                [],
+                            );
+                            if let Err(e) = conn.execute(
+                                "INSERT OR REPLACE INTO group_state (name, enabled) VALUES (?1, ?2)",
+                                rusqlite::params![name_clone, if enabled { 1 } else { 0 }],
+                            ) {
+                                tracing::error!("Failed to save group state for {}: {}", name_clone, e);
+                            }
+                        }
+                    }
+                });
+                break;
+            }
+        }
+
+        if changed {
+            drop(guard);
+            self.recalculate_candidates().await;
+        }
+
+        Ok(found)
+    }
+
     pub async fn recalculate_candidates(&self) {
         let guard = self.inner.read().await;
         let (subgroups, cu) =
@@ -868,6 +952,7 @@ impl BackendPool {
 
                         Some(TreeItem::Group {
                             name: group.name.clone(),
+                            enabled: group.enabled,
                             strategy: strategy_str,
                             members,
                         })

@@ -16,7 +16,7 @@ High-performance proxy load balancer written in Rust. Supports SOCKS5, Shadowsoc
 - **Transport Layer:** TCP, UDP, and Unix Domain Sockets (UDS) for both inbound and outbound.
 
 ### Routing & Load Balancing
-- **Hierarchical Routing:** Bind specific inbounds to nested backend groups; groups can reference each other.
+- **Hierarchical Routing:** Bind specific inbounds to nested backend groups; groups can reference each other. Group members can be explicitly listed or dynamically mapped via **Regex pattern matching**.
 - **Routing Strategies:**
   - `failover` — Uses the first healthy backend in configured order.
   - `urltest` — Routes to the backend with the lowest health-check latency.

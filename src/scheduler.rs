@@ -15,6 +15,7 @@ pub enum GroupMember {
 #[derive(Debug, Clone)]
 pub struct Group {
     pub name: String,
+    pub enabled: bool,
     pub strategy: GroupStrategy,
     pub unhealthy_ratio: f32,
     pub members: Vec<GroupMember>,
@@ -77,28 +78,51 @@ pub fn build_groups_and_failover_order(
     group_configs: &[GroupConfig],
     failover_order_cfg: Option<&Vec<String>>,
 ) -> (Vec<Group>, Vec<Target>) {
-    let enabled_groups: Vec<&GroupConfig> = group_configs.iter().filter(|gc| gc.enabled).collect();
-
-    let group_name_to_idx: HashMap<&str, usize> = enabled_groups
+    let group_name_to_idx: HashMap<&str, usize> = group_configs
         .iter()
         .enumerate()
         .map(|(i, gc)| (gc.name.as_str(), i))
         .collect();
 
-    let mut groups = Vec::with_capacity(enabled_groups.len());
-    for gc in enabled_groups {
+    let mut groups = Vec::with_capacity(group_configs.len());
+    for gc in group_configs {
         let mut members = Vec::new();
         for member_cfg in &gc.members {
-            let member_name = member_cfg.name();
             let member_weight = member_cfg.weight();
-            if let Some(&g_idx) = group_name_to_idx.get(member_name) {
-                members.push(GroupMember::Group(g_idx, member_weight));
-            } else if let Some(pos) = entries.iter().position(|e| e.info.name == member_name) {
-                members.push(GroupMember::Backend(pos, member_weight));
+            
+            if let Some(member_name) = member_cfg.name() {
+                if let Some(&g_idx) = group_name_to_idx.get(member_name) {
+                    members.push(GroupMember::Group(g_idx, member_weight));
+                } else if let Some(pos) = entries.iter().position(|e| e.info.name == member_name) {
+                    members.push(GroupMember::Backend(pos, member_weight));
+                } else {
+                    tracing::warn!("Group '{}' refers to unknown member '{}'", gc.name, member_name);
+                }
+            }
+            
+            if let Some(pattern) = member_cfg.regex() {
+                match regex::Regex::new(pattern) {
+                    Ok(re) => {
+                        let mut matched = false;
+                        for (pos, entry) in entries.iter().enumerate() {
+                            if re.is_match(&entry.info.name) {
+                                members.push(GroupMember::Backend(pos, member_weight));
+                                matched = true;
+                            }
+                        }
+                        if !matched {
+                            tracing::warn!("Group '{}' regex '{}' matched no backends", gc.name, pattern);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!("Group '{}' has invalid regex '{}': {}", gc.name, pattern, e);
+                    }
+                }
             }
         }
         groups.push(Group {
             name: gc.name.clone(),
+            enabled: gc.enabled,
             strategy: gc.strategy,
             unhealthy_ratio: gc.unhealthy_ratio,
             members,
@@ -154,13 +178,15 @@ pub struct RawSubGroup {
     pub members: Vec<(usize, u32)>,
 }
 
-/// Recursively collect backend candidates from a group, returning ordered blocks of indices.
 pub fn collect_group_candidates_recursive(
     group: &Group,
     entries: &[BackendEntry],
     groups: &[Group],
     parent_weight: u32,
 ) -> (Vec<RawSubGroup>, Vec<(usize, u32)>) {
+    if !group.enabled {
+        return (Vec::new(), Vec::new());
+    }
     let mut healthy_subgroups = Vec::new();
     let mut unhealthy = Vec::new();
 

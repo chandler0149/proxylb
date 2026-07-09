@@ -188,6 +188,8 @@ pub fn create_router(pool: BackendPool) -> Router {
         .route("/api/status", get(api_status))
         .route("/api/backends/{name}/enable", post(api_enable_backend))
         .route("/api/backends/{name}/disable", post(api_disable_backend))
+        .route("/api/groups/{name}/enable", post(api_enable_group))
+        .route("/api/groups/{name}/disable", post(api_disable_group))
         .route(
             "/api/filter/items",
             axum::routing::get(api_get_items)
@@ -256,6 +258,40 @@ async fn api_disable_backend(
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> impl IntoResponse {
     match pool.set_backend_enabled(&name, false).await {
+        Ok(found) => {
+            if found {
+                axum::http::StatusCode::OK
+            } else {
+                axum::http::StatusCode::NOT_FOUND
+            }
+        }
+        Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// POST /api/groups/:name/enable
+async fn api_enable_group(
+    State(pool): State<BackendPool>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    match pool.set_group_enabled(&name, true).await {
+        Ok(found) => {
+            if found {
+                axum::http::StatusCode::OK
+            } else {
+                axum::http::StatusCode::NOT_FOUND
+            }
+        }
+        Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// POST /api/groups/:name/disable
+async fn api_disable_group(
+    State(pool): State<BackendPool>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    match pool.set_group_enabled(&name, false).await {
         Ok(found) => {
             if found {
                 axum::http::StatusCode::OK
