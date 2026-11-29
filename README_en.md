@@ -14,6 +14,7 @@ High-performance proxy load balancer written in Rust. Supports SOCKS5, Shadowsoc
 - **Inbound:** SOCKS5 (TCP/UDS/UDP, auth, TLS), Shadowsocks (TCP/UDP, AEAD ciphers), HTTP (`CONNECT` tunnel, `GET` proxy, Basic Auth, TLS), and MTProto (FakeTLS for Telegram).
 - **Outbound:** Direct, SOCKS5h (TCP/UDS/UDP), and Shadowsocks (TCP/UDP).
 - **Transport Layer:** TCP, UDP, and Unix Domain Sockets (UDS) for both inbound and outbound.
+- **Built-in FRPC Remote Forwarding:** Native compatibility with [`fatedier/frp`](https://github.com/fatedier/frp) (`frps`), supporting multiple remote `frps` servers, HashiCorp Yamux stream multiplexing (`tcp_mux`), TLS transport, and pre-established work connection pools (`pool_count`). Exposes local inbounds directly to remote public ports without external `frpc` binaries or loopback socket hops (`PrebuiltInboundHandler`).
 
 ### Routing & Load Balancing
 - **Hierarchical Routing:** Bind specific inbounds to nested backend groups; groups can reference each other. Group members can be explicitly listed or dynamically mapped via **Regex pattern matching**.
@@ -107,9 +108,27 @@ Route different inbound protocols to specific backend groups.
 ## ⚙️ Configuration
 
 ```yaml
+# Global FRPC remote server configuration (compatible with fatedier/frp frps)
+frpc:
+  - name: "frps-hk"
+    endpoint: "frps-hk.example.com:7000"
+    key: "my-frps-auth-token"
+    pool_count: 5
+    tcp_mux: true
+    tls: false
+  - name: "frps-us"
+    endpoint: "frps-us.example.com:7000"
+    key: "another-frps-token"
+    pool_count: 8
+    tcp_mux: true
+    tls: true
+
 inbounds:
   - type: socks5
     listen: "127.0.0.1:1080"
+    forward:
+      server: "frps-hk"
+      remote_port: 11080
   - type: http
     listen: "127.0.0.1:8080"
   - type: mtproto
@@ -121,6 +140,11 @@ inbounds:
     password: "securepassword"
     method: "chacha20-ietf-poly1305"
     route: "telegram-group"
+    forward:
+      - server: "frps-hk"
+        remote_port: 18388
+      - server: "frps-us"
+        remote_port: 18388
 
 backends:
   - name: "direct-out"

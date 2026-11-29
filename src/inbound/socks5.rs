@@ -110,6 +110,83 @@ pub async fn run_socks5_inbound(
     }
 }
 
+/// Pre-compiled SOCKS5 authentication config so we don't allocate `Config` per connection.
+#[derive(Clone)]
+#[allow(deprecated)]
+pub enum PrebuiltSocks5Auth {
+    NoAuth(Arc<Config<DenyAuthentication>>),
+    UserPass(Arc<Config<SimpleUserPassword>>),
+}
+
+impl PrebuiltSocks5Auth {
+    #[allow(deprecated)]
+    pub fn new(username: Option<String>, password: Option<String>) -> Self {
+        if let (Some(u), Some(p)) = (username, password) {
+            let mut config = Config::<DenyAuthentication>::default();
+            config.set_execute_command(false);
+            config.set_dns_resolve(false);
+            let config = config.with_authentication(SimpleUserPassword {
+                username: u,
+                password: p,
+            });
+            Self::UserPass(Arc::new(config))
+        } else {
+            let mut config = Config::<DenyAuthentication>::default();
+            config.set_execute_command(false);
+            config.set_dns_resolve(false);
+            Self::NoAuth(Arc::new(config))
+        }
+    }
+}
+
+/// Handle a single SOCKS5 connection with pre-built auth and TLS acceptor.
+#[allow(deprecated)]
+pub async fn serve_socks5_stream_prebuilt<S>(
+    stream: S,
+    pool: BackendPool,
+    stats: Arc<crate::backend::InboundStats>,
+    local_filter_manager: Option<Arc<crate::filter::FilterManager>>,
+    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    auth: PrebuiltSocks5Auth,
+    route_idx: Option<usize>,
+    client_id: crate::stats::ClientId,
+    udp_enabled: bool,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + AsRawStreamRef + 'static,
+{
+    match auth {
+        PrebuiltSocks5Auth::NoAuth(cfg) => {
+            handle_socks5_connection(
+                stream,
+                pool,
+                stats,
+                local_filter_manager,
+                tls_acceptor,
+                cfg,
+                route_idx,
+                client_id,
+                udp_enabled,
+            )
+            .await
+        }
+        PrebuiltSocks5Auth::UserPass(cfg) => {
+            handle_socks5_connection(
+                stream,
+                pool,
+                stats,
+                local_filter_manager,
+                tls_acceptor,
+                cfg,
+                route_idx,
+                client_id,
+                udp_enabled,
+            )
+            .await
+        }
+    }
+}
+
 /// Handle a single SOCKS5 connection.
 #[allow(deprecated)]
 async fn handle_socks5_connection<S, A>(

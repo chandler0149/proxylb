@@ -116,6 +116,7 @@ pub struct BackendPool {
     route_caches: Arc<ArcSwap<Vec<Arc<CachedCandidates>>>>,
     pub hot_paths: Arc<ArcSwap<Vec<BackendHotPath>>>,
     pub inbound_stats: Arc<parking_lot::Mutex<Vec<Arc<InboundStats>>>>,
+    pub frpc_status: Arc<parking_lot::Mutex<Vec<FrpcServerStatusView>>>,
     pub rt_chg_signal: tokio::sync::watch::Receiver<u64>,
     pub filter_manager: Arc<crate::filter::FilterManager>,
     pub ancillary_handle: tokio::runtime::Handle,
@@ -277,6 +278,7 @@ impl BackendPool {
             route_caches,
             hot_paths,
             inbound_stats: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            frpc_status: Arc::new(parking_lot::Mutex::new(Vec::new())),
             rt_chg_signal,
             filter_manager: Arc::new(crate::filter::FilterManager::new(
                 &filter_config,
@@ -304,6 +306,7 @@ impl BackendPool {
             name,
             listen,
             inbound_type,
+            forwards: parking_lot::Mutex::new(Vec::new()),
             total_connections: AtomicU64::new(0),
             active_connections: AtomicI64::new(0),
             tx_bytes: AtomicU64::new(0),
@@ -311,6 +314,30 @@ impl BackendPool {
         });
         stats_list.push(Arc::clone(&stats));
         stats
+    }
+
+    /// Set the configured remote frpc forwards on an inbound listener.
+    pub fn set_inbound_forwards(&self, listen: &str, forwards: Vec<InboundForwardView>) {
+        let stats_list = self.inbound_stats.lock();
+        if let Some(existing) = stats_list.iter().find(|s| s.listen == listen) {
+            *existing.forwards.lock() = forwards;
+        }
+    }
+
+    /// Retrieve a snapshot of the frpc server and proxy statuses.
+    pub fn get_frpc_status(&self) -> Vec<FrpcServerStatusView> {
+        let guard = self.frpc_status.lock();
+        guard
+            .iter()
+            .map(|s| {
+                let mut v = s.clone();
+                v.pool_hits = s.runtime_counters.pool_hits.load(Ordering::Relaxed);
+                v.pool_misses = s.runtime_counters.pool_misses.load(Ordering::Relaxed);
+                v.active_work_conns = s.runtime_counters.active_work_conns.load(Ordering::Relaxed);
+                v.total_work_conns = s.runtime_counters.total_work_conns.load(Ordering::Relaxed);
+                v
+            })
+            .collect()
     }
 
     pub async fn get_groups_snapshot(
@@ -354,6 +381,7 @@ impl BackendPool {
                 name: s.name.clone(),
                 listen: s.listen.clone(),
                 inbound_type: s.inbound_type.clone(),
+                forwards: s.forwards.lock().clone(),
                 total_connections: s.total_connections.load(Ordering::Relaxed),
                 active_connections: s.active_connections.load(Ordering::Relaxed),
                 tx_bytes: s.tx_bytes.load(Ordering::Relaxed),
@@ -1132,12 +1160,15 @@ async fn refill_pool_task(
 
 #[cfg(test)]
 mod tests {
-    use crate::backend::{health_status::*, info::*, pool::*, stats::*};
+    use crate::backend::pool::*;
     use crate::config::GroupStrategy;
 
     fn make_cfg(addr: &str, name: &str) -> BackendConfig {
         BackendConfig {
-            max_fails: 1,
+            unhealthy_threshold: 1,
+            recover_threshold: 1,
+            hooks: vec![],
+            tcp: None,
             network: None,
             backend_type: "socks5".to_string(),
             address: Some(addr.to_string()),
@@ -1168,6 +1199,8 @@ mod tests {
             &crate::config::FilterConfig::default(),
             tokio::runtime::Handle::current(),
             std::collections::HashSet::new(),
+            None,
+            None,
         )
     }
 
@@ -1180,6 +1213,9 @@ mod tests {
         // Group 1 uses urltest
         let g1 = GroupConfig {
             name: "group-urltest".to_string(),
+            enabled: true,
+            unhealthy_ratio: 1.0,
+            hooks: vec![],
             strategy: GroupStrategy::UrlTest,
             members: vec![
                 crate::config::GroupMemberConfig::String("b1".to_string()),
@@ -1190,6 +1226,9 @@ mod tests {
         // Group 2 uses failover
         let g2 = GroupConfig {
             name: "group-failover".to_string(),
+            enabled: true,
+            unhealthy_ratio: 1.0,
+            hooks: vec![],
             strategy: GroupStrategy::Failover,
             members: vec![
                 crate::config::GroupMemberConfig::String("b2".to_string()),
@@ -1250,6 +1289,9 @@ mod tests {
             ],
             &[GroupConfig {
                 name: "group-fo".to_string(),
+                enabled: true,
+                unhealthy_ratio: 1.0,
+                hooks: vec![],
                 strategy: GroupStrategy::Failover,
                 members: vec![
                     crate::config::GroupMemberConfig::String("b2".to_string()),
@@ -1279,6 +1321,9 @@ mod tests {
 
         let g = GroupConfig {
             name: "group-lb".to_string(),
+            enabled: true,
+            unhealthy_ratio: 1.0,
+            hooks: vec![],
             strategy: GroupStrategy::LoadBalance,
             members: vec![
                 crate::config::GroupMemberConfig::String("b1".to_string()),
@@ -1346,6 +1391,9 @@ mod tests {
         // g1 is loadbalance (dynamic)
         let g1 = GroupConfig {
             name: "g-lb".to_string(),
+            enabled: true,
+            unhealthy_ratio: 1.0,
+            hooks: vec![],
             strategy: GroupStrategy::LoadBalance,
             members: vec![crate::config::GroupMemberConfig::String("b1".to_string())],
         };
@@ -1353,6 +1401,9 @@ mod tests {
         // g2 is failover (static)
         let g2 = GroupConfig {
             name: "g-fo".to_string(),
+            enabled: true,
+            unhealthy_ratio: 1.0,
+            hooks: vec![],
             strategy: GroupStrategy::Failover,
             members: vec![crate::config::GroupMemberConfig::String("b2".to_string())],
         };
@@ -1384,6 +1435,9 @@ mod tests {
 
         let g1 = GroupConfig {
             name: "group-1".to_string(),
+            enabled: true,
+            unhealthy_ratio: 1.0,
+            hooks: vec![],
             strategy: GroupStrategy::Failover,
             members: vec![crate::config::GroupMemberConfig::String("b1".to_string())],
         };
@@ -1403,6 +1457,9 @@ mod tests {
         // Reload with b2 added and b2 added to group-1
         let g1_new = GroupConfig {
             name: "group-1".to_string(),
+            enabled: true,
+            unhealthy_ratio: 1.0,
+            hooks: vec![],
             strategy: GroupStrategy::Failover,
             members: vec![
                 crate::config::GroupMemberConfig::String("b1".to_string()),
@@ -1415,6 +1472,7 @@ mod tests {
                 &[b1, b2],
                 &[g1_new],
                 Some(&vec!["group-1".to_string()]),
+                None,
                 None,
             )
             .await
@@ -1445,7 +1503,10 @@ mod tests {
 
         // Reload with b1 having updated pool_size and credentials
         let b1_updated = BackendConfig {
-            max_fails: 1,
+            unhealthy_threshold: 1,
+            recover_threshold: 1,
+            hooks: vec![],
+            tcp: None,
             network: None,
             backend_type: "socks5".to_string(),
             address: Some("127.0.0.1:8081".to_string()),
@@ -1459,7 +1520,10 @@ mod tests {
             force_healthy: false,
         };
 
-        let (added, removed, kept) = pool.reload(&[b1_updated], &[], None, None).await.unwrap();
+        let (added, removed, kept) = pool
+            .reload(&[b1_updated], &[], None, None, None)
+            .await
+            .unwrap();
 
         assert_eq!(added, 0);
         assert_eq!(removed, 0);
@@ -1546,7 +1610,10 @@ mod tests {
     fn test_uds_backend_endpoint_resolution() {
         // Test UDS resolution for socks5
         let cfg_s5 = BackendConfig {
-            max_fails: 1,
+            unhealthy_threshold: 1,
+            recover_threshold: 1,
+            hooks: vec![],
+            tcp: None,
             network: None,
             backend_type: "socks5".to_string(),
             address: Some("unix:///tmp/s5.sock".to_string()),
@@ -1567,7 +1634,10 @@ mod tests {
 
         // Test UDS resolution for shadowsocks (ss)
         let cfg_ss = BackendConfig {
-            max_fails: 1,
+            unhealthy_threshold: 1,
+            recover_threshold: 1,
+            hooks: vec![],
+            tcp: None,
             network: None,
             backend_type: "ss".to_string(),
             address: Some("unix:///tmp/ss.sock".to_string()),
@@ -1588,7 +1658,10 @@ mod tests {
 
         // Test legacy uds type
         let cfg_legacy = BackendConfig {
-            max_fails: 1,
+            unhealthy_threshold: 1,
+            recover_threshold: 1,
+            hooks: vec![],
+            tcp: None,
             network: None,
             backend_type: "uds".to_string(),
             address: Some("/tmp/legacy.sock".to_string()),
@@ -1609,7 +1682,10 @@ mod tests {
 
         // Test TCP resolution
         let cfg_tcp = BackendConfig {
-            max_fails: 1,
+            unhealthy_threshold: 1,
+            recover_threshold: 1,
+            hooks: vec![],
+            tcp: None,
             network: None,
             backend_type: "socks5".to_string(),
             address: Some("127.0.0.1:1080".to_string()),

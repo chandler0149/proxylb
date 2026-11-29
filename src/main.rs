@@ -6,6 +6,7 @@
 mod backend;
 pub mod config;
 pub mod filter;
+pub mod frpc;
 pub mod health;
 pub mod hook;
 pub mod inbound;
@@ -285,6 +286,10 @@ async fn main_async(
         }));
     }
 
+    // Spawn frpc remote forwarding clients if configured.
+    let mut frpc_cancel = CancellationToken::new();
+    frpc::start_frpc_clients(&config, pool.clone(), frpc_cancel.clone(), &ancillary_handle);
+
     // Spawn independent OS threads for each worker core
     let worker_cores = worker_cores.unwrap_or_else(|| {
         if let Some(core_ids) = core_affinity::get_core_ids() {
@@ -378,6 +383,7 @@ async fn main_async(
                                 password,
                                 route,
                                 network,
+                                ..
                             } => {
                                 let local_filter_manager = filter.as_ref().map(|f| {
                                     let mgr =
@@ -435,6 +441,7 @@ async fn main_async(
                                 tls: tls_cfg,
                                 route,
                                 network,
+                                ..
                             } => {
                                 let local_filter_manager = filter.as_ref().map(|f| {
                                     let mgr =
@@ -492,6 +499,7 @@ async fn main_async(
                                 username,
                                 password,
                                 route,
+                                ..
                             } => {
                                 let local_filter_manager = filter.as_ref().map(|f| {
                                     let mgr =
@@ -546,6 +554,7 @@ async fn main_async(
                                 tls: tls_cfg,
                                 filter,
                                 route,
+                                ..
                             } => {
                                 let local_filter_manager = filter.as_ref().map(|f| {
                                     let mgr =
@@ -641,6 +650,7 @@ async fn main_async(
                     &pool,
                     &mut health_cancel,
                     &mut adblock_cancel,
+                    &mut frpc_cancel,
                     &initial_inbounds,
                     &ancillary_handle,
                     Some(hook_tx.clone()),
@@ -660,6 +670,7 @@ async fn main_async(
     })
     .await?;
 
+    frpc_cancel.cancel();
     adblock_cancel.cancel();
     health_cancel.cancel();
 
@@ -677,6 +688,7 @@ async fn perform_hot_reload(
     pool: &backend::BackendPool,
     health_cancel: &mut CancellationToken,
     adblock_cancel: &mut CancellationToken,
+    frpc_cancel: &mut CancellationToken,
     initial_inbounds: &[config::InboundItemConfig],
     ancillary_handle: &tokio::runtime::Handle,
     hook_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::hook::HookEvent>>,
@@ -691,6 +703,11 @@ async fn perform_hot_reload(
 
     // Warn about inbound listener changes that require a restart.
     warn_if_inbounds_changed(initial_inbounds, &new_config.all_inbounds());
+
+    // Restart frpc clients with updated configuration.
+    frpc_cancel.cancel();
+    *frpc_cancel = CancellationToken::new();
+    frpc::start_frpc_clients(&new_config, pool.clone(), frpc_cancel.clone(), ancillary_handle);
 
     // Update filter enabled state.
     pool.filter_manager.set_enabled(new_config.filter.enabled);

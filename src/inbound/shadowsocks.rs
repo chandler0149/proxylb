@@ -196,6 +196,61 @@ async fn run_shadowsocks_udp(
     }
 }
 
+/// Pre-derived Shadowsocks state so key derivation and context allocation happen only once.
+#[derive(Clone)]
+pub struct PrebuiltSsState {
+    pub context: SharedContext,
+    pub method: CipherKind,
+    pub key: Arc<[u8]>,
+}
+
+impl PrebuiltSsState {
+    pub fn new(password: &str, method_str: &str) -> anyhow::Result<Self> {
+        let method: CipherKind = method_str
+            .parse()
+            .map_err(|_| anyhow::anyhow!("unsupported cipher: {}", method_str))?;
+        let dummy_addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        let ss_config = SsServerConfig::new(dummy_addr, password, method)
+            .map_err(|e| anyhow::anyhow!("shadowsocks config error: {}", e))?;
+        let key: Arc<[u8]> = ss_config.key().into();
+        let context: SharedContext = Context::new_shared(shadowsocks::config::ServerType::Server);
+        Ok(Self {
+            context,
+            method,
+            key,
+        })
+    }
+}
+
+/// Handle a single Shadowsocks stream directly using pre-derived state.
+pub async fn serve_ss_stream_prebuilt<S>(
+    stream: S,
+    client_id: crate::stats::ClientId,
+    state: &PrebuiltSsState,
+    pool: BackendPool,
+    stats: Arc<crate::backend::InboundStats>,
+    local_filter_manager: Option<Arc<crate::filter::FilterManager>>,
+    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    route_idx: Option<usize>,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + AsRawStreamRef + 'static,
+{
+    handle_ss_connection(
+        stream,
+        client_id,
+        state.context.clone(),
+        state.method,
+        &state.key,
+        pool,
+        stats,
+        local_filter_manager,
+        tls_acceptor,
+        route_idx,
+    )
+    .await
+}
+
 /// Handle a single Shadowsocks connection.
 async fn handle_ss_connection<S>(
     stream: S,

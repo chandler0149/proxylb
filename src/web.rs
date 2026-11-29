@@ -168,6 +168,7 @@ struct ApiResponse {
     memory: MemStats,
     cpu: CpuStats,
     inbounds: Vec<crate::backend::InboundStatsView>,
+    frpc: Vec<crate::backend::FrpcServerStatusView>,
     clients: Vec<crate::stats::ClientStatsView>,
     domains: Vec<crate::stats::DomainStatsView>,
     blocked_domains: Vec<crate::stats::DomainStatsView>,
@@ -349,6 +350,8 @@ mod tests {
             &FilterConfig::default(),
             tokio::runtime::Handle::current(),
             std::collections::HashSet::new(),
+            None,
+            None,
         )
         .unwrap();
 
@@ -384,6 +387,8 @@ mod tests {
             &FilterConfig::default(),
             tokio::runtime::Handle::current(),
             std::collections::HashSet::new(),
+            None,
+            None,
         )
         .unwrap();
 
@@ -414,6 +419,7 @@ async fn api_status(State(pool): State<BackendPool>) -> Json<ApiResponse> {
     let memory = get_memory_usage();
     let cpu = get_cpu_usage();
     let inbounds = pool.get_inbound_stats();
+    let frpc = pool.get_frpc_status();
     let clients = pool.client_manager.get_views();
 
     let engine = pool.filter_manager.engine.load();
@@ -436,6 +442,7 @@ async fn api_status(State(pool): State<BackendPool>) -> Json<ApiResponse> {
         memory,
         cpu,
         inbounds,
+        frpc,
         clients,
         domains,
         blocked_domains,

@@ -817,6 +817,15 @@ function App() {
                       <div data-tooltip={inbound.listen} style={{ display: 'flex', minWidth: 0, marginTop: '4px' }}>
                         <div className="inbound-address truncate-text" title={inbound.listen} style={{ width: '100%' }}>Listen: {inbound.listen}</div>
                       </div>
+                      {inbound.forwards && inbound.forwards.length > 0 && (
+                        <div className="inbound-forwards-row">
+                          {inbound.forwards.map((fwd, fIdx) => (
+                            <span key={fIdx} className="frpc-forward-tag" title={`Forwarded via frpc server '${fwd.server}' to remote port ${fwd.remote_port}`}>
+                              🌐 {fwd.server}:{fwd.remote_port}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', flexShrink: 0, justifyContent: 'center' }}>
                       <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
@@ -854,6 +863,17 @@ function App() {
                           </span>
                         </div>
                       </div>
+                      {inbound.forwards && inbound.forwards.length > 0 && (
+                        <div style={{ marginTop: '8px', paddingTop: '8px', borderTop: '1px solid var(--border-subtle)', fontSize: '0.78rem', fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)' }}>
+                          <div style={{ fontWeight: 600, marginBottom: '4px', textTransform: 'uppercase', fontSize: '0.7rem' }}>FRPC Remote Forwards</div>
+                          {inbound.forwards.map((fwd, fIdx) => (
+                            <div key={fIdx} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0' }}>
+                              <span>{fwd.name || `${inbound.inbound_type}-${fwd.remote_port}`}</span>
+                              <span style={{ color: 'var(--accent-blue)', fontWeight: 600 }}>→ {fwd.server}:{fwd.remote_port}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                       <div style={{ height: '60px', marginTop: '10px' }}>
                         <ResponsiveContainer width="100%" height="100%">
                           <LineChart data={inboundSpeeds[chartKey] || Array(10).fill({ tx_speed: 0, rx_speed: 0 })}>
@@ -876,6 +896,119 @@ function App() {
           </div>
         )}
       </div>
+
+      {/* 2.5. FRPC Remote Servers & Forward Tunnels (shown when frpc servers are configured) */}
+      {data?.frpc && data.frpc.length > 0 && (
+        <div>
+          <h2 className="section-title">🌐 FRPC Remote Servers & Forward Tunnels</h2>
+          <div className="inbounds-grid">
+            {data.frpc.map((srv, idx) => {
+              const expandKey = `frpc-expand-${srv.name}-${idx}`;
+              const isExpanded = expandedItems.has(expandKey);
+              const totalPoolReqs = (srv.pool_hits || 0) + (srv.pool_misses || 0);
+              const hitRate = totalPoolReqs > 0 ? ((srv.pool_hits / totalPoolReqs) * 100).toFixed(1) + '%' : '—';
+              const registeredCount = (srv.proxies || []).filter(p => p.registered).length;
+              const totalProxies = (srv.proxies || []).length;
+
+              return (
+                <div key={expandKey} className={`inbound-card ${isExpanded ? 'expanded' : 'collapsed'}`}>
+                  <div className="inbound-header" onClick={() => toggleExpand(expandKey)} style={{ cursor: 'pointer', paddingBottom: isExpanded ? '0.8rem' : '0' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: 1 }}>
+                      <div className="inbound-title" style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        <span style={{ flexShrink: 0 }}>🌐</span>
+                        <span className="truncate-text" title={srv.name}>{srv.name}</span>
+                        {srv.tcp_mux && <span className="inbound-badge socks5" style={{ fontSize: '0.68rem', padding: '2px 7px' }}>yamux</span>}
+                        {srv.tls && <span className="inbound-badge shadowsocks" style={{ fontSize: '0.68rem', padding: '2px 7px' }}>tls</span>}
+                      </div>
+                      <div className="inbound-address truncate-text" title={srv.endpoint} style={{ marginTop: '4px' }}>
+                        Endpoint: {srv.endpoint}
+                      </div>
+                      <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '4px', fontFamily: 'var(--font-mono)' }}>
+                        Forwards: {registeredCount}/{totalProxies} active • Pool: {srv.pool_count}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', flexShrink: 0 }}>
+                      <span className={`status-badge ${srv.connected ? 'status-healthy' : 'status-unhealthy'}`} style={{ padding: '4px 10px', fontSize: '0.7rem' }}>
+                        <span className="status-dot"></span>
+                        {srv.connected ? 'Connected' : 'Disconnected'}
+                      </span>
+                      <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '6px', fontFamily: 'var(--font-mono)' }}>
+                        {Math.max(0, srv.active_work_conns || 0)} work conn
+                      </span>
+                    </div>
+                  </div>
+
+                  {isExpanded && (
+                    <div className="inbound-body">
+                      <div className="inbound-stats-list">
+                        <div className="inbound-stat-item">
+                          <span className="inbound-stat-label">Active / Total Work</span>
+                          <span className="inbound-stat-value" style={{ color: 'var(--accent-blue)' }}>
+                            {Math.max(0, srv.active_work_conns || 0)} / {srv.total_work_conns || 0}
+                          </span>
+                        </div>
+                        <div className="inbound-stat-item">
+                          <span className="inbound-stat-label">Work Pool (Hit / Miss)</span>
+                          <span className="inbound-stat-value">
+                            {srv.pool_hits || 0} / {srv.pool_misses || 0} ({hitRate})
+                          </span>
+                        </div>
+                        {srv.run_id && (
+                          <div className="inbound-stat-item">
+                            <span className="inbound-stat-label">Run ID</span>
+                            <span className="inbound-stat-value truncate-text" title={srv.run_id} style={{ fontSize: '0.8rem' }}>{srv.run_id}</span>
+                          </div>
+                        )}
+                        {srv.server_version && (
+                          <div className="inbound-stat-item">
+                            <span className="inbound-stat-label">FRPS Version</span>
+                            <span className="inbound-stat-value" style={{ fontSize: '0.8rem' }}>v{srv.server_version}</span>
+                          </div>
+                        )}
+                      </div>
+
+                      {srv.last_error && (
+                        <div style={{ marginTop: '8px', padding: '6px 8px', borderRadius: '6px', background: 'rgba(255, 61, 113, 0.1)', color: 'var(--accent-red)', fontSize: '0.75rem', fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
+                          ⚠️ {srv.last_error}
+                        </div>
+                      )}
+
+                      {srv.proxies && srv.proxies.length > 0 && (
+                        <div style={{ marginTop: '10px' }}>
+                          <div className="history-title" style={{ marginBottom: '6px' }}>Forwarded Inbound Proxies</div>
+                          <table className="history-table">
+                            <thead>
+                              <tr>
+                                <th>Local Inbound</th>
+                                <th>Remote Port</th>
+                                <th>Status</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {srv.proxies.map((p, pIdx) => (
+                                <tr key={pIdx}>
+                                  <td title={p.proxy_name}>
+                                    <span style={{ textTransform: 'uppercase', fontWeight: 600, fontSize: '0.7rem', marginRight: '4px', color: 'var(--accent-blue)' }}>{p.inbound_type}</span>
+                                    {p.inbound_listen}
+                                  </td>
+                                  <td>:{p.remote_port}</td>
+                                  <td className={p.registered ? 'history-success' : 'history-fail'} title={p.error || p.remote_addr || ''}>
+                                    {p.registered ? '✓ LIVE' : (p.error ? '✗ ERR' : '…')}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* 3. Group and Standalone Backend Stats */}
       <div>
