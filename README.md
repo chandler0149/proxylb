@@ -14,9 +14,10 @@
 - **入站:** SOCKS5 (TCP/UDS/UDP，可选认证与 TLS)、Shadowsocks (TCP/UDP，AEAD 加密)、HTTP (`CONNECT` 隧道与 `GET` 代理，可选 Basic Auth 和 TLS)、MTProto (FakeTLS，可用作 Telegram 代理)。
 - **出站:** 直连 (Direct)、SOCKS5h (TCP/UDS/UDP)、Shadowsocks (TCP/UDP)。
 - **传输层:** 入站和出站均支持 TCP、UDP 和 Unix 域套接字 (UDS)。
+- **内置 FRPC 远程转发:** 原生兼容 [`fatedier/frp`](https://github.com/fatedier/frp) (`frps`) 协议，支持配置多个远程 `frps` 服务器、HashiCorp Yamux 多路复用 (`tcp_mux`)、TLS 传输以及预热工作连接池 (`pool_count`)，无需外部 `frpc` 进程即可将本地入站直接暴露到公网端口，并通过零回环直派 (`PrebuiltInboundHandler`) 接入入站处理流水线。
 
 ### 路由与负载均衡
-- **层级路由:** 将特定的入站监听器绑定到嵌套策略组，策略组可相互引用。
+- **层级路由:** 将特定的入站监听器绑定到嵌套策略组，策略组可相互引用。策略组成员支持显式声明，也可通过**正则表达式 (Regex)** 动态匹配批量绑定后端。
 - **路由策略:**
   - `failover` — 按配置顺序，优先使用第一个健康的后端。
   - `urltest` — 路由到健康检查延迟最低的后端。
@@ -107,9 +108,29 @@ ProxyLB 为最大吞吐量和极低延迟而生：
 ## ⚙️ 配置示例
 
 ```yaml
+# 全局 FRPC 远程服务器配置（兼容 fatedier/frp frps）
+frpc:
+  - name: "frps-hk"
+    endpoint: "frps-hk.example.com:7000"
+    user: "proxylb-hk"          # 可选：frpc 用户名（用于 Login 及代理名前缀 "<user>.<name>"）
+    key: "my-frps-auth-token"
+    pool_count: 5
+    tcp_mux: true
+    tls: false
+  - name: "frps-us"
+    endpoint: "frps-us.example.com:7000"
+    user: "proxylb-us"
+    key: "another-frps-token"
+    pool_count: 8
+    tcp_mux: true
+    tls: true
+
 inbounds:
   - type: socks5
     listen: "127.0.0.1:1080"
+    forward:
+      server: "frps-hk"
+      remote_port: 11080
   - type: http
     listen: "127.0.0.1:8080"
   - type: mtproto
@@ -121,6 +142,11 @@ inbounds:
     password: "securepassword"
     method: "chacha20-ietf-poly1305"
     route: "telegram-group"
+    forward:
+      - server: "frps-hk"
+        remote_port: 18388
+      - server: "frps-us"
+        remote_port: 18388
 
 backends:
   - name: "direct-out"

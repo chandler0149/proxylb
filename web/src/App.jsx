@@ -10,6 +10,8 @@ function App() {
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState('all'); // 'all', 'groups', 'backends', 'filter'
+  const [backendSearch, setBackendSearch] = useState('');
+  const [expandedItems, setExpandedItems] = useState(new Set());
 
   const [filterRules, setFilterRules] = useState([]);
   const [filterUrls, setFilterUrls] = useState([]);
@@ -47,6 +49,18 @@ function App() {
     return next;
   };
 
+  const toggleExpand = (id) => {
+    setExpandedItems(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+
   // Fetch status helper
   const fetchStatus = async () => {
     try {
@@ -65,7 +79,8 @@ function App() {
         setInboundSpeeds(prevSpeeds => {
           const nextSpeeds = { ...prevSpeeds };
           json.inbounds.forEach(inbound => {
-            const prev = previousInboundsRef.current[inbound.listen];
+            const uniqueId = `inbound-${inbound.name}-${inbound.listen}`;
+            const prev = previousInboundsRef.current[uniqueId];
             let txSpeed = 0;
             let rxSpeed = 0;
             if (prev) {
@@ -75,15 +90,15 @@ function App() {
               rxSpeed = Number((rxDiff / timeDiffSec).toFixed(2));
             }
             
-            if (!nextSpeeds[inbound.listen]) {
-              nextSpeeds[inbound.listen] = Array(10).fill({ time: '', tx_speed: 0, rx_speed: 0 });
+            if (!nextSpeeds[uniqueId]) {
+              nextSpeeds[uniqueId] = Array(10).fill({ time: '', tx_speed: 0, rx_speed: 0 });
             }
-            nextSpeeds[inbound.listen] = pushHistory(
-              nextSpeeds[inbound.listen],
+            nextSpeeds[uniqueId] = pushHistory(
+              nextSpeeds[uniqueId],
               { time: timeLabel, tx_speed: txSpeed, rx_speed: rxSpeed }
             );
             
-            previousInboundsRef.current[inbound.listen] = {
+            previousInboundsRef.current[uniqueId] = {
               tx_bytes: inbound.tx_bytes,
               rx_bytes: inbound.rx_bytes
             };
@@ -171,6 +186,23 @@ function App() {
       });
       if (!response.ok) {
         throw new Error(`Failed to ${action} backend ${name}`);
+      }
+      // Re-fetch status immediately
+      fetchStatus();
+    } catch (err) {
+    }
+  };
+
+  // Toggle group enabled state
+  const handleToggleGroup = async (name, currentEnabled) => {
+    try {
+      const host = apiHost.replace(/\/$/, '');
+      const action = currentEnabled ? 'disable' : 'enable';
+      const response = await fetch(`${host}/api/groups/${name}/${action}`, {
+        method: 'POST',
+      });
+      if (!response.ok) {
+        throw new Error(`Failed to ${action} group ${name}`);
       }
       // Re-fetch status immediately
       fetchStatus();
@@ -363,29 +395,48 @@ function App() {
     // reversing gives newest first, and then we slice to 5 items.
     const recentHistory = [...(b.history || [])].reverse().slice(0, 5);
 
+    const isExpanded = expandedItems.has(b.name);
+
     return (
-      <div key={b.name} className="card">
-        <div className="card-header">
-          <div>
-            <div className="card-name">
-              {b.name}
-              {b.group && <span className="card-group-tag">{b.group}</span>}
-              <label className="toggle-switch">
-                <input
-                  type="checkbox"
-                  checked={b.enabled}
-                  onChange={() => handleToggleBackend(b.name, b.enabled)}
-                />
-                <span className="slider"></span>
-              </label>
+      <div key={b.name} className={`card ${isExpanded ? 'expanded' : 'collapsed'}`}>
+        <div className="card-header" onClick={() => toggleExpand(b.name)} style={{ cursor: 'pointer', paddingBottom: isExpanded ? '1rem' : '0' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: 1 }}>
+            <div className="card-name" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span data-tooltip={b.name} style={{ display: 'inline-flex', flex: '0 1 auto', minWidth: 0 }}>
+                <span className="truncate-text" title={b.name} style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{b.name}</span>
+              </span>
+              {b.group && <span className="card-group-tag" style={{ flexShrink: 0 }}>{b.group}</span>}
+              <div onClick={(e) => e.stopPropagation()} style={{ flexShrink: 0 }}>
+                <label className="toggle-switch">
+                  <input
+                    type="checkbox"
+                    checked={b.enabled}
+                    onChange={() => handleToggleBackend(b.name, b.enabled)}
+                  />
+                  <span className="slider"></span>
+                </label>
+              </div>
             </div>
-            <div className="card-address">{b.address}</div>
+            <div data-tooltip={b.address} style={{ display: 'flex', minWidth: 0 }}>
+              <div className="card-address" title={b.address} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', width: '100%' }}>{b.address}</div>
+            </div>
           </div>
-          <span className={`status-badge ${!b.enabled ? 'status-disabled' : (b.healthy ? 'status-healthy' : 'status-unhealthy')}`}>
-            <span className="status-dot"></span>
-            {!b.enabled ? 'Disabled' : (b.healthy ? 'Healthy' : 'Unhealthy')}
-          </span>
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', flexShrink: 0 }}>
+            <span className={`status-badge ${!b.enabled ? 'status-disabled' : (b.healthy ? 'status-healthy' : 'status-unhealthy')}`}>
+              <span className="status-dot"></span>
+              {!b.enabled ? 'Disabled' : (b.healthy ? 'Healthy' : 'Unhealthy')}
+            </span>
+            <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
+              {Math.max(0, b.active_connections)} conn
+            </span>
+            <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+              {b.last_latency_ms != null ? `${b.last_latency_ms} ms` : '—'}
+            </span>
+          </div>
         </div>
+
+        {isExpanded && (
+          <div className="card-body">
 
         <div className="metrics">
           <div className="metric">
@@ -492,15 +543,21 @@ function App() {
                       {h.latency_ms != null ? `${h.latency_ms} ms` : '—'}
                       {h.handshake_latency_ms != null ? ` (${h.handshake_latency_ms} ms)` : ''}
                     </td>
-                    <td className="error-text" title={h.error || ''}>
-                      {h.error || '—'}
+                    <td>
+                      <div data-tooltip={h.error || ''} style={{ display: 'inline-flex', maxWidth: '160px' }}>
+                        <div className="error-text" title={h.error || ''} style={{ maxWidth: '100%' }}>
+                          {h.error || 'OK'}
+                        </div>
+                      </div>
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           )}
-        </div>
+          </div>
+          </div>
+        )}
       </div>
     );
   };
@@ -527,19 +584,40 @@ function App() {
       // Sort members by data usage descending
       const sortedMembers = [...(item.members || [])].sort((a, b) => getUsage(b) - getUsage(a));
 
+      const groupId = `group-${item.name}`;
+      const isExpanded = expandedItems.has(groupId);
+
       return (
         <div key={`tree-${item.name}-${index}`} className="tree-node-wrapper">
-          <div className="tree-group-card">
-            <div className="card-header" style={{ alignItems: 'center' }}>
-              <div className="card-name" style={{ fontSize: '1.15rem' }}>
-                <span>📂 Group: {item.name}</span>
+          <div className={`tree-group-card ${!item.enabled ? 'group-disabled' : ''} ${isExpanded ? 'expanded' : 'collapsed'}`}>
+            <div className="card-header" onClick={() => toggleExpand(groupId)} style={{ alignItems: 'center', cursor: 'pointer', display: 'flex', gap: '8px' }}>
+              <div className="card-name" style={{ fontSize: '1.15rem', display: 'flex', flex: '1', minWidth: 0 }}>
+                <span data-tooltip={`Group: ${item.name}`} style={{ display: 'inline-flex', flex: '0 1 auto', minWidth: 0 }}>
+                  <span className="truncate-text" title={`Group: ${item.name}`} style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {isExpanded ? '📂' : '📁'} Group: {item.name}
+                  </span>
+                </span>
               </div>
-              <span className="card-group-tag" style={{ background: 'rgba(0, 176, 255, 0.1)', color: 'var(--accent-blue)', border: '1px solid rgba(0, 176, 255, 0.2)', padding: '3px 10px', borderRadius: '12px', fontSize: '0.8rem', textTransform: 'uppercase', fontWeight: 600 }}>{item.strategy}</span>
+              <span className="card-group-tag" style={{ background: 'rgba(0, 176, 255, 0.1)', color: 'var(--accent-blue)', border: '1px solid rgba(0, 176, 255, 0.2)', padding: '3px 10px', borderRadius: '12px', fontSize: '0.8rem', textTransform: 'uppercase', fontWeight: 600, flexShrink: 0 }}>
+                {item.strategy}
+              </span>
+              <div onClick={(e) => e.stopPropagation()} style={{ flexShrink: 0 }}>
+                <label className="toggle-switch">
+                  <input
+                    type="checkbox"
+                    checked={item.enabled}
+                    onChange={() => handleToggleGroup(item.name, item.enabled)}
+                  />
+                  <span className="slider"></span>
+                </label>
+              </div>
             </div>
           </div>
-          <div className="tree-group-children">
-            {sortedMembers.map((m, i) => renderTreeItem(m, i))}
-          </div>
+          {isExpanded && (
+            <div className="tree-group-children">
+              {sortedMembers.map((m, i) => renderTreeItem(m, i))}
+            </div>
+          )}
         </div>
       );
     }
@@ -718,63 +796,219 @@ function App() {
           <div className="empty-state">No inbound listeners configured</div>
         ) : (
           <div className="inbounds-grid">
-            {sortedInbounds.map((inbound) => {
+            {sortedInbounds.map((inbound, index) => {
               const badgeClass = inbound.inbound_type.toLowerCase();
               const usage = (inbound.tx_bytes || 0) + (inbound.rx_bytes || 0);
+              const chartKey = `inbound-${inbound.name}-${inbound.listen}`;
+              const expandKey = `inbound-expand-${inbound.name}-${inbound.listen}-${index}`;
+              const isExpanded = expandedItems.has(expandKey);
+
               return (
-                <div key={inbound.listen} className="inbound-card">
-                  <div className="inbound-header">
-                    <div className="inbound-title">🔌 {inbound.name}</div>
-                    <span className={`inbound-badge ${badgeClass}`}>{inbound.inbound_type}</span>
-                  </div>
-                  <div className="inbound-address">Listen: {inbound.listen}</div>
-                  <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                    Total Data: <strong>{formatBytes(usage)}</strong>
-                  </div>
-                  <div className="inbound-stats-list">
-                    <div className="inbound-stat-item">
-                      <span className="inbound-stat-label">Active Conn</span>
-                      <span className="inbound-stat-value" style={{ color: 'var(--accent-blue)' }}>{inbound.active_connections}</span>
+                <div key={expandKey} className={`inbound-card ${isExpanded ? 'expanded' : 'collapsed'}`}>
+                  <div className="inbound-header" onClick={() => toggleExpand(expandKey)} style={{ cursor: 'pointer', paddingBottom: isExpanded ? '1rem' : '0' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: 1 }}>
+                      <div className="inbound-title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <span style={{ flexShrink: 0 }}>🔌</span>
+                        <span data-tooltip={inbound.name} style={{ display: 'inline-flex', minWidth: 0 }}>
+                          <span className="truncate-text" title={inbound.name}>{inbound.name}</span>
+                        </span>
+                        <span className={`inbound-badge ${badgeClass}`} style={{ flexShrink: 0 }}>{inbound.inbound_type}</span>
+                      </div>
+                      <div data-tooltip={inbound.listen} style={{ display: 'flex', minWidth: 0, marginTop: '4px' }}>
+                        <div className="inbound-address truncate-text" title={inbound.listen} style={{ width: '100%' }}>Listen: {inbound.listen}</div>
+                      </div>
+                      {inbound.forwards && inbound.forwards.length > 0 && (
+                        <div className="inbound-forwards-row">
+                          {inbound.forwards.map((fwd, fIdx) => (
+                            <span key={fIdx} className="frpc-forward-tag" title={`Forwarded via frpc server '${fwd.server}' to remote port ${fwd.remote_port}`}>
+                              🌐 {fwd.server}:{fwd.remote_port}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                    <div className="inbound-stat-item">
-                      <span className="inbound-stat-label">Total Conn</span>
-                      <span className="inbound-stat-value">{inbound.total_connections}</span>
-                    </div>
-                    <div className="inbound-stat-item" style={{ borderTop: '1px solid rgba(255,255,255,0.03)', paddingTop: '8px' }}>
-                      <span className="inbound-stat-label">Uploaded</span>
-                      <span className="inbound-stat-value" style={{ color: '#ffa726', display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
-                        {formatBytes(inbound.tx_bytes)}
-                        <span style={{ fontSize: '0.75rem', opacity: 0.8 }}>↑ {formatBytes(inboundSpeeds[inbound.listen]?.[9]?.tx_speed || 0)}/s</span>
-                      </span>
-                    </div>
-                    <div className="inbound-stat-item" style={{ borderTop: '1px solid rgba(255,255,255,0.03)', paddingTop: '8px' }}>
-                      <span className="inbound-stat-label">Downloaded</span>
-                      <span className="inbound-stat-value" style={{ color: 'var(--accent-green)', display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
-                        {formatBytes(inbound.rx_bytes)}
-                        <span style={{ fontSize: '0.75rem', opacity: 0.8 }}>↓ {formatBytes(inboundSpeeds[inbound.listen]?.[9]?.rx_speed || 0)}/s</span>
-                      </span>
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', flexShrink: 0, justifyContent: 'center' }}>
+                      <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                        <strong>{formatBytes(usage)}</strong>
+                      </div>
+                      <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
+                        {inbound.active_connections} conn
+                      </div>
                     </div>
                   </div>
-                  <div style={{ height: '60px', marginTop: '10px' }}>
-                    <ResponsiveContainer width="100%" height="100%">
-                      <LineChart data={inboundSpeeds[inbound.listen] || Array(10).fill({ tx_speed: 0, rx_speed: 0 })}>
-                        <Line type="monotone" dataKey="tx_speed" stroke="#ffa726" strokeWidth={2} dot={false} isAnimationActive={false} />
-                        <Line type="monotone" dataKey="rx_speed" stroke="var(--accent-green)" strokeWidth={2} dot={false} isAnimationActive={false} />
-                        <YAxis hide domain={['auto', 'auto']} />
-                        <Tooltip
-                          contentStyle={{ backgroundColor: 'rgba(0,0,0,0.8)', border: 'none', borderRadius: '4px', fontSize: '0.75rem', color: '#fff' }}
-                          formatter={(value) => `${formatBytes(value)}/s`}
-                          labelFormatter={() => ''}
-                        />
-                      </LineChart>
-                    </ResponsiveContainer>
-                  </div>
+
+                  {isExpanded && (
+                    <div className="inbound-body">
+                      <div className="inbound-stats-list">
+                        <div className="inbound-stat-item">
+                          <span className="inbound-stat-label">Active Conn</span>
+                          <span className="inbound-stat-value" style={{ color: 'var(--accent-blue)' }}>{inbound.active_connections}</span>
+                        </div>
+                        <div className="inbound-stat-item">
+                          <span className="inbound-stat-label">Total Conn</span>
+                          <span className="inbound-stat-value">{inbound.total_connections}</span>
+                        </div>
+                        <div className="inbound-stat-item" style={{ borderTop: '1px solid rgba(255,255,255,0.03)', paddingTop: '8px' }}>
+                          <span className="inbound-stat-label">Uploaded</span>
+                          <span className="inbound-stat-value" style={{ color: '#ffa726', display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
+                            {formatBytes(inbound.tx_bytes)}
+                            <span style={{ fontSize: '0.75rem', opacity: 0.8 }}>↑ {formatBytes(inboundSpeeds[chartKey]?.[9]?.tx_speed || 0)}/s</span>
+                          </span>
+                        </div>
+                        <div className="inbound-stat-item" style={{ borderTop: '1px solid rgba(255,255,255,0.03)', paddingTop: '8px' }}>
+                          <span className="inbound-stat-label">Downloaded</span>
+                          <span className="inbound-stat-value" style={{ color: 'var(--accent-green)', display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
+                            {formatBytes(inbound.rx_bytes)}
+                            <span style={{ fontSize: '0.75rem', opacity: 0.8 }}>↓ {formatBytes(inboundSpeeds[chartKey]?.[9]?.rx_speed || 0)}/s</span>
+                          </span>
+                        </div>
+                      </div>
+                      {inbound.forwards && inbound.forwards.length > 0 && (
+                        <div style={{ marginTop: '8px', paddingTop: '8px', borderTop: '1px solid var(--border-subtle)', fontSize: '0.78rem', fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)' }}>
+                          <div style={{ fontWeight: 600, marginBottom: '4px', textTransform: 'uppercase', fontSize: '0.7rem' }}>FRPC Remote Forwards</div>
+                          {inbound.forwards.map((fwd, fIdx) => (
+                            <div key={fIdx} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0' }}>
+                              <span>{fwd.name || `${inbound.inbound_type}-${fwd.remote_port}`}</span>
+                              <span style={{ color: 'var(--accent-blue)', fontWeight: 600 }}>→ {fwd.server}:{fwd.remote_port}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div style={{ height: '60px', marginTop: '10px' }}>
+                        <ResponsiveContainer width="100%" height="100%">
+                          <LineChart data={inboundSpeeds[chartKey] || Array(10).fill({ tx_speed: 0, rx_speed: 0 })}>
+                            <Line type="monotone" dataKey="tx_speed" stroke="#ffa726" strokeWidth={2} dot={false} isAnimationActive={false} />
+                            <Line type="monotone" dataKey="rx_speed" stroke="var(--accent-green)" strokeWidth={2} dot={false} isAnimationActive={false} />
+                            <YAxis hide domain={['auto', 'auto']} />
+                            <Tooltip
+                              contentStyle={{ backgroundColor: 'rgba(0,0,0,0.8)', border: 'none', borderRadius: '4px', fontSize: '0.75rem', color: '#fff' }}
+                              formatter={(value) => `${formatBytes(value)}/s`}
+                              labelFormatter={() => ''}
+                            />
+                          </LineChart>
+                        </ResponsiveContainer>
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}
           </div>
         )}
       </div>
+
+      {/* 2.5. FRPC Remote Servers & Forward Tunnels (shown when frpc servers are configured) */}
+      {data?.frpc && data.frpc.length > 0 && (
+        <div>
+          <h2 className="section-title">🌐 FRPC Remote Servers & Forward Tunnels</h2>
+          <div className="inbounds-grid">
+            {data.frpc.map((srv, idx) => {
+              const expandKey = `frpc-expand-${srv.name}-${idx}`;
+              const isExpanded = expandedItems.has(expandKey);
+              const totalPoolReqs = (srv.pool_hits || 0) + (srv.pool_misses || 0);
+              const hitRate = totalPoolReqs > 0 ? ((srv.pool_hits / totalPoolReqs) * 100).toFixed(1) + '%' : '—';
+              const registeredCount = (srv.proxies || []).filter(p => p.registered).length;
+              const totalProxies = (srv.proxies || []).length;
+
+              return (
+                <div key={expandKey} className={`inbound-card ${isExpanded ? 'expanded' : 'collapsed'}`}>
+                  <div className="inbound-header" onClick={() => toggleExpand(expandKey)} style={{ cursor: 'pointer', paddingBottom: isExpanded ? '0.8rem' : '0' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: 1 }}>
+                      <div className="inbound-title" style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        <span style={{ flexShrink: 0 }}>🌐</span>
+                        <span className="truncate-text" title={srv.name}>{srv.name}</span>
+                        {srv.tcp_mux && <span className="inbound-badge socks5" style={{ fontSize: '0.68rem', padding: '2px 7px' }}>yamux</span>}
+                        {srv.tls && <span className="inbound-badge shadowsocks" style={{ fontSize: '0.68rem', padding: '2px 7px' }}>tls</span>}
+                      </div>
+                      <div className="inbound-address truncate-text" title={srv.endpoint} style={{ marginTop: '4px' }}>
+                        Endpoint: {srv.endpoint}{srv.user ? ` • User: ${srv.user}` : ''}
+                      </div>
+                      <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '4px', fontFamily: 'var(--font-mono)' }}>
+                        Forwards: {registeredCount}/{totalProxies} active • Pool: {srv.pool_count}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', flexShrink: 0 }}>
+                      <span className={`status-badge ${srv.connected ? 'status-healthy' : 'status-unhealthy'}`} style={{ padding: '4px 10px', fontSize: '0.7rem' }}>
+                        <span className="status-dot"></span>
+                        {srv.connected ? 'Connected' : 'Disconnected'}
+                      </span>
+                      <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '6px', fontFamily: 'var(--font-mono)' }}>
+                        {Math.max(0, srv.active_work_conns || 0)} work conn
+                      </span>
+                    </div>
+                  </div>
+
+                  {isExpanded && (
+                    <div className="inbound-body">
+                      <div className="inbound-stats-list">
+                        <div className="inbound-stat-item">
+                          <span className="inbound-stat-label">Active / Total Work</span>
+                          <span className="inbound-stat-value" style={{ color: 'var(--accent-blue)' }}>
+                            {Math.max(0, srv.active_work_conns || 0)} / {srv.total_work_conns || 0}
+                          </span>
+                        </div>
+                        <div className="inbound-stat-item">
+                          <span className="inbound-stat-label">Work Pool (Hit / Miss)</span>
+                          <span className="inbound-stat-value">
+                            {srv.pool_hits || 0} / {srv.pool_misses || 0} ({hitRate})
+                          </span>
+                        </div>
+                        {srv.run_id && (
+                          <div className="inbound-stat-item">
+                            <span className="inbound-stat-label">Run ID</span>
+                            <span className="inbound-stat-value truncate-text" title={srv.run_id} style={{ fontSize: '0.8rem' }}>{srv.run_id}</span>
+                          </div>
+                        )}
+                        {srv.server_version && (
+                          <div className="inbound-stat-item">
+                            <span className="inbound-stat-label">FRPS Version</span>
+                            <span className="inbound-stat-value" style={{ fontSize: '0.8rem' }}>v{srv.server_version}</span>
+                          </div>
+                        )}
+                      </div>
+
+                      {srv.last_error && (
+                        <div style={{ marginTop: '8px', padding: '6px 8px', borderRadius: '6px', background: 'rgba(255, 61, 113, 0.1)', color: 'var(--accent-red)', fontSize: '0.75rem', fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
+                          ⚠️ {srv.last_error}
+                        </div>
+                      )}
+
+                      {srv.proxies && srv.proxies.length > 0 && (
+                        <div style={{ marginTop: '10px' }}>
+                          <div className="history-title" style={{ marginBottom: '6px' }}>Forwarded Inbound Proxies</div>
+                          <table className="history-table">
+                            <thead>
+                              <tr>
+                                <th>Local Inbound</th>
+                                <th>Remote Port</th>
+                                <th>Status</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {srv.proxies.map((p, pIdx) => (
+                                <tr key={pIdx}>
+                                  <td title={p.proxy_name}>
+                                    <span style={{ textTransform: 'uppercase', fontWeight: 600, fontSize: '0.7rem', marginRight: '4px', color: 'var(--accent-blue)' }}>{p.inbound_type}</span>
+                                    {p.inbound_listen}
+                                  </td>
+                                  <td>:{p.remote_port}</td>
+                                  <td className={p.registered ? 'history-success' : 'history-fail'} title={p.error || p.remote_addr || ''}>
+                                    {p.registered ? '✓ LIVE' : (p.error ? '✗ ERR' : '…')}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* 3. Group and Standalone Backend Stats */}
       <div>
@@ -820,36 +1054,67 @@ function App() {
           </div>
         </div>
 
-        {activeTab === 'all' && (
-          <div className="tree-root">
-            {data?.tree && data.tree.length > 0 ? (
-              data.tree.map((item, idx) => renderTreeItem(item, idx))
-            ) : (
+        {/* Backend Search Input */}
+        <div style={{ marginBottom: '1.5rem', display: 'flex', alignItems: 'center', gap: '10px' }}>
+          <span style={{ fontSize: '1.1rem' }}>🔍</span>
+          <input
+            type="text"
+            value={backendSearch}
+            onChange={(e) => setBackendSearch(e.target.value)}
+            placeholder="Search backends (Regex supported)"
+            style={{
+              padding: '8px 12px',
+              borderRadius: '8px',
+              border: '1px solid var(--border-subtle)',
+              background: 'var(--bg-input)',
+              color: 'var(--text-primary)',
+              width: '300px',
+              outline: 'none',
+              fontFamily: 'var(--font-mono)'
+            }}
+          />
+        </div>
+
+        {(activeTab === 'all' || activeTab === 'groups' || activeTab === 'backends') && (
+          <div className="tree-container">
+            {data?.tree?.map((item, index) => {
+              if (activeTab === 'groups' && item.type !== 'group') return null;
+              if (activeTab === 'backends' && item.type !== 'backend') return null;
+
+              // Recursive filter function based on backendSearch regex
+              const filterTree = (node, regex) => {
+                if (!regex) return node;
+                if (node.type === 'backend') {
+                  return regex.test(node.status.name) ? node : null;
+                }
+                if (node.type === 'group') {
+                  const filteredMembers = (node.members || []).map(m => filterTree(m, regex)).filter(Boolean);
+                  if (filteredMembers.length > 0) {
+                    return { ...node, members: filteredMembers };
+                  }
+                  return null;
+                }
+                return null;
+              };
+
+              let searchRegex = null;
+              if (backendSearch.trim()) {
+                try {
+                  searchRegex = new RegExp(backendSearch.trim(), 'i');
+                } catch (e) {
+                  // Fallback to literal search if regex is invalid
+                  const escapeRegExp = (string) => string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                  searchRegex = new RegExp(escapeRegExp(backendSearch.trim()), 'i');
+                }
+              }
+
+              const filteredItem = filterTree(item, searchRegex);
+              if (!filteredItem) return null;
+
+              return renderTreeItem(filteredItem, index);
+            })}
+            {(!data?.tree || data.tree.length === 0) && (
               <div className="empty-state">No routing hierarchy configured</div>
-            )}
-          </div>
-        )}
-
-        {activeTab === 'groups' && (
-          <div className="groups-grid">
-            {data?.tree && data.tree.filter(item => item.type === 'group').length > 0 ? (
-              data.tree
-                .filter(item => item.type === 'group')
-                .map((item, idx) => renderTreeItem(item, idx))
-            ) : (
-              <div className="empty-state">No backend groups configured</div>
-            )}
-          </div>
-        )}
-
-        {activeTab === 'backends' && (
-          <div className="backends-grid">
-            {data?.tree && data.tree.filter(item => item.type === 'backend').length > 0 ? (
-              data.tree
-                .filter(item => item.type === 'backend')
-                .map((item) => renderBackendCard(item.status))
-            ) : (
-              <div className="empty-state">No standalone backends configured</div>
             )}
           </div>
         )}

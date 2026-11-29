@@ -52,6 +52,120 @@ pub struct Config {
     pub hooks: Vec<HookConfig>,
     /// Directory for runtime data like the SQLite database.
     pub run_dir: Option<String>,
+    /// Global frpc server configurations for exposing local inbounds remotely.
+    #[serde(default)]
+    pub frpc: FrpcGlobalConfig,
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+pub struct FrpcServerConfig {
+    pub name: String,
+    #[serde(alias = "address", alias = "server_addr", alias = "addr")]
+    pub endpoint: String,
+    #[serde(default, alias = "token", alias = "auth_token")]
+    pub key: Option<String>,
+    #[serde(default = "default_frpc_tcp_mux")]
+    pub tcp_mux: bool,
+    #[serde(default)]
+    pub tls: bool,
+    /// When TLS is enabled, whether to prepend the custom 0x17 FRP_TLS_HEAD_BYTE (default: false, i.e. disableCustomTLSFirstByte = true).
+    #[serde(default)]
+    pub tls_custom_first_byte: bool,
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Number of pre-established work connections to maintain in the pool (default: 5).
+    #[serde(default, alias = "pool_size")]
+    pub pool_count: Option<usize>,
+}
+
+fn default_frpc_tcp_mux() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum FrpcGlobalConfig {
+    List(Vec<FrpcServerConfig>),
+    Struct {
+        #[serde(default)]
+        servers: Vec<FrpcServerConfig>,
+    },
+    Map(std::collections::HashMap<String, FrpcMapItemConfig>),
+}
+
+impl Default for FrpcGlobalConfig {
+    fn default() -> Self {
+        FrpcGlobalConfig::List(Vec::new())
+    }
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+pub struct FrpcMapItemConfig {
+    #[serde(alias = "address", alias = "server_addr", alias = "addr")]
+    pub endpoint: String,
+    #[serde(default, alias = "token", alias = "auth_token")]
+    pub key: Option<String>,
+    #[serde(default = "default_frpc_tcp_mux")]
+    pub tcp_mux: bool,
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(default)]
+    pub tls_custom_first_byte: bool,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default, alias = "pool_size")]
+    pub pool_count: Option<usize>,
+}
+
+impl FrpcGlobalConfig {
+    pub fn servers(&self) -> Vec<FrpcServerConfig> {
+        match self {
+            FrpcGlobalConfig::List(list) => list.clone(),
+            FrpcGlobalConfig::Struct { servers } => servers.clone(),
+            FrpcGlobalConfig::Map(map) => {
+                let mut list: Vec<_> = map
+                    .iter()
+                    .map(|(name, item)| FrpcServerConfig {
+                        name: name.clone(),
+                        endpoint: item.endpoint.clone(),
+                        key: item.key.clone(),
+                        tcp_mux: item.tcp_mux,
+                        tls: item.tls,
+                        tls_custom_first_byte: item.tls_custom_first_byte,
+                        user: item.user.clone(),
+                        pool_count: item.pool_count,
+                    })
+                    .collect();
+                list.sort_by(|a, b| a.name.cmp(&b.name));
+                list
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+pub struct InboundForwardItemConfig {
+    pub server: String,
+    #[serde(alias = "port")]
+    pub remote_port: u16,
+    #[serde(default, alias = "proxy_name")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum InboundForwardConfig {
+    Single(InboundForwardItemConfig),
+    Multiple(Vec<InboundForwardItemConfig>),
+}
+
+impl InboundForwardConfig {
+    pub fn items(&self) -> Vec<InboundForwardItemConfig> {
+        match self {
+            InboundForwardConfig::Single(item) => vec![item.clone()],
+            InboundForwardConfig::Multiple(items) => items.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
@@ -151,17 +265,26 @@ impl Default for GroupStrategy {
 pub enum GroupMemberConfig {
     String(String),
     Struct {
-        name: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        regex: Option<String>,
         #[serde(default = "default_weight")]
         weight: u32,
     },
 }
 
 impl GroupMemberConfig {
-    pub fn name(&self) -> &str {
+    pub fn name(&self) -> Option<&str> {
         match self {
-            Self::String(s) => s,
-            Self::Struct { name, .. } => name,
+            Self::String(s) => Some(s),
+            Self::Struct { name, .. } => name.as_deref(),
+        }
+    }
+    pub fn regex(&self) -> Option<&str> {
+        match self {
+            Self::String(_) => None,
+            Self::Struct { regex, .. } => regex.as_deref(),
         }
     }
     pub fn weight(&self) -> u32 {
@@ -228,6 +351,8 @@ pub enum InboundItemConfig {
         route: Option<String>,
         #[serde(default)]
         network: Option<String>,
+        #[serde(default)]
+        forward: Option<InboundForwardConfig>,
     },
     Shadowsocks {
         listen: String,
@@ -241,6 +366,8 @@ pub enum InboundItemConfig {
         route: Option<String>,
         #[serde(default)]
         network: Option<String>,
+        #[serde(default)]
+        forward: Option<InboundForwardConfig>,
     },
     Http {
         listen: String,
@@ -254,6 +381,8 @@ pub enum InboundItemConfig {
         filter: Option<FilterConfig>,
         #[serde(default)]
         route: Option<String>,
+        #[serde(default)]
+        forward: Option<InboundForwardConfig>,
     },
     Mtproto {
         listen: String,
@@ -264,7 +393,29 @@ pub enum InboundItemConfig {
         filter: Option<FilterConfig>,
         #[serde(default)]
         route: Option<String>,
+        #[serde(default)]
+        forward: Option<InboundForwardConfig>,
     },
+}
+
+impl InboundItemConfig {
+    pub fn listen(&self) -> &str {
+        match self {
+            InboundItemConfig::Socks5 { listen, .. }
+            | InboundItemConfig::Shadowsocks { listen, .. }
+            | InboundItemConfig::Http { listen, .. }
+            | InboundItemConfig::Mtproto { listen, .. } => listen,
+        }
+    }
+
+    pub fn forward(&self) -> Option<&InboundForwardConfig> {
+        match self {
+            InboundItemConfig::Socks5 { forward, .. }
+            | InboundItemConfig::Shadowsocks { forward, .. }
+            | InboundItemConfig::Http { forward, .. }
+            | InboundItemConfig::Mtproto { forward, .. } => forward.as_ref(),
+        }
+    }
 }
 
 /// SOCKS5 inbound listener.
@@ -277,6 +428,8 @@ pub struct Socks5InboundConfig {
     pub filter: Option<FilterConfig>,
     #[serde(default)]
     pub network: Option<String>,
+    #[serde(default)]
+    pub forward: Option<InboundForwardConfig>,
 }
 
 /// Shadowsocks inbound listener.
@@ -290,6 +443,8 @@ pub struct ShadowsocksInboundConfig {
     pub filter: Option<FilterConfig>,
     #[serde(default)]
     pub network: Option<String>,
+    #[serde(default)]
+    pub forward: Option<InboundForwardConfig>,
 }
 
 /// HTTP inbound listener.
@@ -300,6 +455,8 @@ pub struct HttpInboundConfig {
     pub password: Option<String>,
     #[serde(default)]
     pub filter: Option<FilterConfig>,
+    #[serde(default)]
+    pub forward: Option<InboundForwardConfig>,
 }
 
 /// MTProto inbound listener.
@@ -309,6 +466,8 @@ pub struct MtprotoInboundConfig {
     pub secret: String,
     #[serde(default)]
     pub filter: Option<FilterConfig>,
+    #[serde(default)]
+    pub forward: Option<InboundForwardConfig>,
 }
 
 fn default_filter_enabled() -> bool {
@@ -462,6 +621,7 @@ impl Config {
                 filter: None,
                 route: None,
                 network: s5.network.clone(),
+                forward: s5.forward.clone(),
             });
         }
         if let Some(ref ss) = self.inbound.shadowsocks {
@@ -473,6 +633,7 @@ impl Config {
                 filter: None,
                 route: None,
                 network: ss.network.clone(),
+                forward: ss.forward.clone(),
             });
         }
         if let Some(ref http) = self.inbound.http {
@@ -483,6 +644,7 @@ impl Config {
                 tls: None,
                 filter: None,
                 route: None,
+                forward: http.forward.clone(),
             });
         }
         if let Some(ref mtproto) = self.inbound.mtproto {
@@ -492,6 +654,7 @@ impl Config {
                 tls: None,
                 filter: None,
                 route: None,
+                forward: mtproto.forward.clone(),
             });
         }
         for item in &self.inbounds {
@@ -580,13 +743,14 @@ impl Config {
 
         for group in &self.groups {
             for member in &group.members {
-                let member_name = member.name();
-                if !backend_names.contains(member_name) && !group_names.contains(member_name) {
-                    anyhow::bail!(
-                        "group '{}' refers to non-existent member '{}' (must be a backend or group name)",
-                        group.name,
-                        member_name
-                    );
+                if let Some(member_name) = member.name() {
+                    if !backend_names.contains(member_name) && !group_names.contains(member_name) {
+                        anyhow::bail!(
+                            "group '{}' refers to non-existent member '{}' (must be a backend or group name)",
+                            group.name,
+                            member_name
+                        );
+                    }
                 }
             }
         }
@@ -611,16 +775,17 @@ impl Config {
                 state.insert(current, 1);
                 if let Some(members) = group_map.get(current) {
                     for m in *members {
-                        let m_name = m.name();
-                        if group_names.contains(m_name) {
-                            let s = *state.get(m_name).unwrap_or(&0);
-                            if s == 1 {
-                                anyhow::bail!(
-                                    "cycle detected in group hierarchy involving '{}'",
-                                    m_name
-                                );
-                            } else if s == 0 {
-                                dfs(m_name, group_map, group_names, state)?;
+                        if let Some(m_name) = m.name() {
+                            if group_names.contains(m_name) {
+                                let s = *state.get(m_name).unwrap_or(&0);
+                                if s == 1 {
+                                    anyhow::bail!(
+                                        "cycle detected in group hierarchy involving '{}'",
+                                        m_name
+                                    );
+                                } else if s == 0 {
+                                    dfs(m_name, group_map, group_names, state)?;
+                                }
                             }
                         }
                     }
@@ -687,6 +852,49 @@ impl Config {
             }
         }
 
+        // Validate frpc servers and inbound forward configurations.
+        let mut frpc_server_names = std::collections::HashSet::new();
+        for srv in self.frpc.servers() {
+            if srv.name.trim().is_empty() {
+                anyhow::bail!("frpc server name cannot be empty");
+            }
+            if srv.endpoint.trim().is_empty() {
+                anyhow::bail!("frpc server '{}' endpoint cannot be empty", srv.name);
+            }
+            if !frpc_server_names.insert(srv.name.clone()) {
+                anyhow::bail!("duplicate frpc server name: '{}'", srv.name);
+            }
+        }
+
+        let mut used_server_ports = std::collections::HashSet::new();
+        for item in &self.all_inbounds() {
+            if let Some(fwd_cfg) = item.forward() {
+                for fwd in fwd_cfg.items() {
+                    if !frpc_server_names.contains(&fwd.server) {
+                        anyhow::bail!(
+                            "inbound '{}' forward refers to unknown frpc server '{}'",
+                            item.listen(),
+                            fwd.server
+                        );
+                    }
+                    if fwd.remote_port == 0 {
+                        anyhow::bail!(
+                            "inbound '{}' forward to server '{}' specifies invalid remote_port 0",
+                            item.listen(),
+                            fwd.server
+                        );
+                    }
+                    if !used_server_ports.insert((fwd.server.clone(), fwd.remote_port)) {
+                        anyhow::bail!(
+                            "duplicate forward remote_port {} on frpc server '{}'",
+                            fwd.remote_port,
+                            fwd.server
+                        );
+                    }
+                }
+            }
+        }
+
         Ok(())
     }
 }
@@ -715,7 +923,10 @@ mod tests {
             inbounds: vec![],
             backends: vec![
                 BackendConfig {
-                    max_fails: 1,
+                    unhealthy_threshold: 1,
+                    recover_threshold: 5,
+                    hooks: vec![],
+                    tcp: None,
                     network: None,
                     backend_type: "socks5".to_string(),
                     address: Some("127.0.0.1:8081".to_string()),
@@ -729,7 +940,10 @@ mod tests {
                     force_healthy: false,
                 },
                 BackendConfig {
-                    max_fails: 1,
+                    unhealthy_threshold: 1,
+                    recover_threshold: 5,
+                    hooks: vec![],
+                    tcp: None,
                     network: None,
                     backend_type: "socks5".to_string(),
                     address: Some("127.0.0.1:8082".to_string()),
@@ -745,6 +959,9 @@ mod tests {
             ],
             groups: vec![GroupConfig {
                 name: "g1".to_string(),
+                enabled: true,
+                unhealthy_ratio: 1.0,
+                hooks: vec![],
                 strategy: GroupStrategy::UrlTest,
                 members: vec![GroupMemberConfig::String("b1".to_string())],
             }],
@@ -755,6 +972,9 @@ mod tests {
             cpu_affinity: None,
             filter: FilterConfig::default(),
             advanced: AdvancedConfig::default(),
+            hooks: vec![],
+            run_dir: None,
+            frpc: FrpcGlobalConfig::default(),
         };
         assert!(cfg.validate().is_ok());
     }
@@ -765,7 +985,10 @@ mod tests {
             inbound: InboundConfig::default(),
             inbounds: vec![],
             backends: vec![BackendConfig {
-                max_fails: 1,
+                unhealthy_threshold: 1,
+                recover_threshold: 5,
+                hooks: vec![],
+                tcp: None,
                 network: None,
                 backend_type: "socks5".to_string(),
                 address: Some("127.0.0.1:8081".to_string()),
@@ -781,11 +1004,17 @@ mod tests {
             groups: vec![
                 GroupConfig {
                     name: "g1".to_string(),
+                    enabled: true,
+                    unhealthy_ratio: 1.0,
+                    hooks: vec![],
                     strategy: GroupStrategy::UrlTest,
                     members: vec![GroupMemberConfig::String("g2".to_string())],
                 },
                 GroupConfig {
                     name: "g2".to_string(),
+                    enabled: true,
+                    unhealthy_ratio: 1.0,
+                    hooks: vec![],
                     strategy: GroupStrategy::Failover,
                     members: vec![GroupMemberConfig::String("g1".to_string())],
                 },
@@ -797,6 +1026,9 @@ mod tests {
             cpu_affinity: None,
             filter: FilterConfig::default(),
             advanced: AdvancedConfig::default(),
+            hooks: vec![],
+            run_dir: None,
+            frpc: FrpcGlobalConfig::default(),
         };
         let err = cfg.validate().unwrap_err();
         assert!(
@@ -813,7 +1045,10 @@ mod tests {
             inbounds: vec![],
             backends: vec![
                 BackendConfig {
-                    max_fails: 1,
+                    unhealthy_threshold: 1,
+                    recover_threshold: 5,
+                    hooks: vec![],
+                    tcp: None,
                     network: None,
                     backend_type: "socks5".to_string(),
                     address: Some("127.0.0.1:8081".to_string()),
@@ -827,7 +1062,10 @@ mod tests {
                     force_healthy: false,
                 },
                 BackendConfig {
-                    max_fails: 1,
+                    unhealthy_threshold: 1,
+                    recover_threshold: 5,
+                    hooks: vec![],
+                    tcp: None,
                     network: None,
                     backend_type: "socks5".to_string(),
                     address: Some("127.0.0.1:8082".to_string()),
@@ -844,6 +1082,9 @@ mod tests {
             groups: vec![
                 GroupConfig {
                     name: "leaf".to_string(),
+                    enabled: true,
+                    unhealthy_ratio: 1.0,
+                    hooks: vec![],
                     strategy: GroupStrategy::UrlTest,
                     members: vec![
                         GroupMemberConfig::String("b1".to_string()),
@@ -852,6 +1093,9 @@ mod tests {
                 },
                 GroupConfig {
                     name: "parent".to_string(),
+                    enabled: true,
+                    unhealthy_ratio: 1.0,
+                    hooks: vec![],
                     strategy: GroupStrategy::Failover,
                     members: vec![GroupMemberConfig::String("leaf".to_string())],
                 },
@@ -863,6 +1107,9 @@ mod tests {
             cpu_affinity: None,
             filter: FilterConfig::default(),
             advanced: AdvancedConfig::default(),
+            hooks: vec![],
+            run_dir: None,
+            frpc: FrpcGlobalConfig::default(),
         };
         assert!(cfg.validate().is_ok());
     }
@@ -1075,5 +1322,75 @@ cpu_affinity:
         let affinity = cfg.cpu_affinity.unwrap();
         assert_eq!(affinity.worker_cores.unwrap(), vec![0, 1, 2]);
         assert_eq!(affinity.ancillary_cores.unwrap(), vec![3, 4]);
+    }
+
+    #[test]
+    fn test_frpc_and_inbound_forward_parsing() {
+        let yaml = r#"
+frpc:
+  - name: "hk-frps"
+    endpoint: "203.0.113.10:7000"
+    key: "secret-key-1"
+  - name: "us-frps"
+    endpoint: "198.51.100.20:7000"
+    key: "secret-key-2"
+    tcp_mux: false
+
+inbounds:
+  - type: socks5
+    listen: "127.0.0.1:1081"
+    forward:
+      server: "hk-frps"
+      remote_port: 11081
+  - type: shadowsocks
+    listen: "127.0.0.1:8389"
+    password: "pass"
+    method: "chacha20-ietf-poly1305"
+    forward:
+      - server: "hk-frps"
+        remote_port: 18389
+      - server: "us-frps"
+        remote_port: 18389
+
+backends:
+  - type: direct
+    name: "direct-out"
+"#;
+        let cfg: Config = serde_yaml::from_str(yaml).unwrap();
+        assert!(cfg.validate().is_ok());
+        let servers = cfg.frpc.servers();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].name, "hk-frps");
+        assert_eq!(servers[0].endpoint, "203.0.113.10:7000");
+        assert_eq!(servers[0].key.as_deref(), Some("secret-key-1"));
+        assert!(servers[0].tcp_mux);
+        assert!(!servers[1].tcp_mux);
+
+        let inbounds = cfg.all_inbounds();
+        assert_eq!(inbounds[0].forward().unwrap().items().len(), 1);
+        assert_eq!(inbounds[1].forward().unwrap().items().len(), 2);
+    }
+
+    #[test]
+    fn test_frpc_invalid_server_ref() {
+        let yaml = r#"
+frpc:
+  - name: "hk-frps"
+    endpoint: "203.0.113.10:7000"
+    key: "secret-key-1"
+
+inbounds:
+  - type: socks5
+    listen: "127.0.0.1:1081"
+    forward:
+      server: "nonexistent-frps"
+      remote_port: 11081
+
+backends:
+  - type: direct
+"#;
+        let cfg: Config = serde_yaml::from_str(yaml).unwrap();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("unknown frpc server"));
     }
 }

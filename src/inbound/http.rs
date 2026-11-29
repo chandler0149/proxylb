@@ -66,6 +66,35 @@ pub async fn run_http_inbound(
     .await
 }
 
+/// Handle a single HTTP stream directly using pre-built TLS acceptor and Arc credentials.
+pub async fn serve_http_stream_prebuilt<S>(
+    stream: S,
+    client_id: crate::stats::ClientId,
+    pool: BackendPool,
+    stats: Arc<crate::backend::InboundStats>,
+    local_filter_manager: Option<Arc<crate::filter::FilterManager>>,
+    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    username: Option<Arc<String>>,
+    password: Option<Arc<String>>,
+    route_idx: Option<usize>,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + AsRawStreamRef + 'static,
+{
+    handle_http_connection(
+        stream,
+        client_id,
+        pool,
+        stats,
+        local_filter_manager,
+        tls_acceptor,
+        username,
+        password,
+        route_idx,
+    )
+    .await
+}
+
 /// Handle a single HTTP connection.
 async fn handle_http_connection<S>(
     stream: S,

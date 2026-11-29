@@ -283,6 +283,278 @@ where
     Ok(())
 }
 
+/// Pre-compiled inbound handler state that avoids per-connection allocations,
+/// key derivation, TLS cert generation, and FilterManager construction.
+#[derive(Clone)]
+pub enum PrebuiltInboundHandler {
+    Socks5 {
+        stats: Arc<crate::backend::InboundStats>,
+        local_filter: Option<Arc<crate::filter::FilterManager>>,
+        tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+        auth: socks5::PrebuiltSocks5Auth,
+        route_idx: Option<usize>,
+        udp_enabled: bool,
+    },
+    Shadowsocks {
+        stats: Arc<crate::backend::InboundStats>,
+        local_filter: Option<Arc<crate::filter::FilterManager>>,
+        tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+        state: shadowsocks::PrebuiltSsState,
+        route_idx: Option<usize>,
+    },
+    Http {
+        stats: Arc<crate::backend::InboundStats>,
+        local_filter: Option<Arc<crate::filter::FilterManager>>,
+        tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+        username: Option<Arc<String>>,
+        password: Option<Arc<String>>,
+        route_idx: Option<usize>,
+    },
+    Mtproto {
+        stats: Arc<crate::backend::InboundStats>,
+        local_filter: Option<Arc<crate::filter::FilterManager>>,
+        secret: [u8; 16],
+        route_idx: Option<usize>,
+    },
+}
+
+impl PrebuiltInboundHandler {
+    pub fn from_config(
+        inbound_item: &crate::config::InboundItemConfig,
+        pool: &crate::backend::BackendPool,
+    ) -> anyhow::Result<Self> {
+        match inbound_item {
+            crate::config::InboundItemConfig::Socks5 {
+                listen,
+                username,
+                password,
+                tls,
+                filter,
+                route,
+                network,
+                ..
+            } => {
+                let local_filter = filter.as_ref().map(|f| {
+                    Arc::new(crate::filter::FilterManager::new(
+                        f,
+                        pool.db_path.as_deref(),
+                    ))
+                });
+                let stats = pool.register_inbound(
+                    format!("SOCKS5 ({})", listen),
+                    listen.clone(),
+                    "socks5".to_string(),
+                );
+                let tls_acceptor = tls
+                    .as_ref()
+                    .map(crate::tls::create_tls_acceptor)
+                    .transpose()?;
+                let auth = socks5::PrebuiltSocks5Auth::new(username.clone(), password.clone());
+                let route_idx = route.as_ref().and_then(|r| pool.get_route_index(r));
+                Ok(Self::Socks5 {
+                    stats,
+                    local_filter,
+                    tls_acceptor,
+                    auth,
+                    route_idx,
+                    udp_enabled: network.as_deref() == Some("tcp_udp"),
+                })
+            }
+            crate::config::InboundItemConfig::Shadowsocks {
+                listen,
+                password,
+                method,
+                tls,
+                filter,
+                route,
+                ..
+            } => {
+                let local_filter = filter.as_ref().map(|f| {
+                    Arc::new(crate::filter::FilterManager::new(
+                        f,
+                        pool.db_path.as_deref(),
+                    ))
+                });
+                let stats = pool.register_inbound(
+                    format!("Shadowsocks ({})", listen),
+                    listen.clone(),
+                    "shadowsocks".to_string(),
+                );
+                let tls_acceptor = tls
+                    .as_ref()
+                    .map(crate::tls::create_tls_acceptor)
+                    .transpose()?;
+                let state = shadowsocks::PrebuiltSsState::new(password, method)?;
+                let route_idx = route.as_ref().and_then(|r| pool.get_route_index(r));
+                Ok(Self::Shadowsocks {
+                    stats,
+                    local_filter,
+                    tls_acceptor,
+                    state,
+                    route_idx,
+                })
+            }
+            crate::config::InboundItemConfig::Http {
+                listen,
+                username,
+                password,
+                tls,
+                filter,
+                route,
+                ..
+            } => {
+                let local_filter = filter.as_ref().map(|f| {
+                    Arc::new(crate::filter::FilterManager::new(
+                        f,
+                        pool.db_path.as_deref(),
+                    ))
+                });
+                let stats = pool.register_inbound(
+                    format!("HTTP ({})", listen),
+                    listen.clone(),
+                    "http".to_string(),
+                );
+                let tls_acceptor = tls
+                    .as_ref()
+                    .map(crate::tls::create_tls_acceptor)
+                    .transpose()?;
+                let route_idx = route.as_ref().and_then(|r| pool.get_route_index(r));
+                Ok(Self::Http {
+                    stats,
+                    local_filter,
+                    tls_acceptor,
+                    username: username.clone().map(Arc::new),
+                    password: password.clone().map(Arc::new),
+                    route_idx,
+                })
+            }
+            crate::config::InboundItemConfig::Mtproto {
+                listen,
+                password: secret_hex,
+                filter,
+                route,
+                ..
+            } => {
+                let local_filter = filter.as_ref().map(|f| {
+                    Arc::new(crate::filter::FilterManager::new(
+                        f,
+                        pool.db_path.as_deref(),
+                    ))
+                });
+                let stats = pool.register_inbound(
+                    format!("MTProto ({})", listen),
+                    listen.clone(),
+                    "mtproto".to_string(),
+                );
+                let secret = mtproto::parse_mtproto_secret(secret_hex)?;
+                let route_idx = route.as_ref().and_then(|r| pool.get_route_index(r));
+                Ok(Self::Mtproto {
+                    stats,
+                    local_filter,
+                    secret,
+                    route_idx,
+                })
+            }
+        }
+    }
+
+    pub async fn dispatch<S>(
+        &self,
+        stream: S,
+        client_id: crate::stats::ClientId,
+        pool: crate::backend::BackendPool,
+    ) -> anyhow::Result<()>
+    where
+        S: tokio::io::AsyncRead
+            + tokio::io::AsyncWrite
+            + Unpin
+            + Send
+            + crate::relay::AsRawStreamRef
+            + 'static,
+    {
+        match self {
+            Self::Socks5 {
+                stats,
+                local_filter,
+                tls_acceptor,
+                auth,
+                route_idx,
+                udp_enabled,
+            } => {
+                socks5::serve_socks5_stream_prebuilt(
+                    stream,
+                    pool,
+                    Arc::clone(stats),
+                    local_filter.clone(),
+                    tls_acceptor.clone(),
+                    auth.clone(),
+                    *route_idx,
+                    client_id,
+                    *udp_enabled,
+                )
+                .await
+            }
+            Self::Shadowsocks {
+                stats,
+                local_filter,
+                tls_acceptor,
+                state,
+                route_idx,
+            } => {
+                shadowsocks::serve_ss_stream_prebuilt(
+                    stream,
+                    client_id,
+                    state,
+                    pool,
+                    Arc::clone(stats),
+                    local_filter.clone(),
+                    tls_acceptor.clone(),
+                    *route_idx,
+                )
+                .await
+            }
+            Self::Http {
+                stats,
+                local_filter,
+                tls_acceptor,
+                username,
+                password,
+                route_idx,
+            } => {
+                http::serve_http_stream_prebuilt(
+                    stream,
+                    client_id,
+                    pool,
+                    Arc::clone(stats),
+                    local_filter.clone(),
+                    tls_acceptor.clone(),
+                    username.clone(),
+                    password.clone(),
+                    *route_idx,
+                )
+                .await
+            }
+            Self::Mtproto {
+                stats,
+                local_filter,
+                secret,
+                route_idx,
+            } => {
+                mtproto::serve_mtproto_stream_prebuilt(
+                    stream,
+                    client_id,
+                    pool,
+                    Arc::clone(stats),
+                    local_filter.clone(),
+                    *secret,
+                    *route_idx,
+                )
+                .await
+            }
+        }
+    }
+}
+
 /// Helper function to check if a target address points to a private/loopback address.
 #[allow(dead_code)]
 pub fn is_private_target_sync(target: &crate::outbound::TargetAddr) -> bool {

@@ -120,6 +120,12 @@ impl BackendInfo {
         let name = cfg.name.clone().unwrap_or_else(|| {
             if is_direct {
                 format!("direct-{}", index)
+            } else if let BackendEndpoint::Unix { path } = &endpoint {
+                let file_name = std::path::Path::new(path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("backend-{}", index));
+                format!("{}_{}", cfg.backend_type, file_name)
             } else {
                 format!("backend-{}", index)
             }

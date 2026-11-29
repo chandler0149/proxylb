@@ -13,10 +13,42 @@ filter:
   files:
     - "/etc/proxylb/custom-blocklist.txt"
 
+# Global frpc configuration (compatible with fatedier/frp frps)
+# Allows exposing local inbounds to one or more remote frps servers using a
+# pre-established work connection pool (no P2P mode; server-forwarded work connections).
+#
+# Supported server fields:
+#   name                  - Unique identifier referenced by inbound `forward.server`
+#   endpoint (or address) - Remote frps bind address ("host:port")
+#   key (or token)        - Optional authentication token matching frps `auth.token`
+#   pool_count (pool_size)- Number of pre-established work connections in pool (default: 5)
+#   tcp_mux               - Enable HashiCorp Yamux stream multiplexing (default: true)
+#   tls                   - Enable TLS transport to frps (default: false)
+#   tls_custom_first_byte - Prepend 0x17 FRP_TLS_HEAD_BYTE before TLS handshake (default: false)
+#   user                  - Optional frpc user prefix for proxy names
+frpc:
+  - name: "frps-hk"
+    endpoint: "frps-hk.example.com:7000"
+    user: "proxylb-hk"            # Optional frpc user (sent in Login & prefixed to proxy names as "<user>.<name>")
+    key: "my-frps-auth-token"
+    pool_count: 5
+    tcp_mux: true
+    tls: false
+  - name: "frps-us"
+    endpoint: "frps-us.example.com:7000"
+    user: "proxylb-us"
+    key: "another-frps-token"
+    pool_count: 8
+    tcp_mux: true
+    tls: true
+    tls_custom_first_byte: false
+
 # Multiple Inbound Listeners Reference
 # ------------------------------------
 # Each inbound can optionally specify a `route` field to bind it to a specific
 # group or backend name. If omitted, the inbound uses the global `failover_order`.
+# Each inbound can also specify a `forward` block (single item or list) to expose
+# the inbound on one or more remote `frps` servers at `remote_port`.
 #
 # Routing topology example:
 #
@@ -25,7 +57,7 @@ filter:
 #   Inbound C (http :8081)    ──(none)──▶  global failover_order (default)
 #
 inbounds:
-  # ── Inbound A: binds to "proxy-group" ────────────────────────────────────────
+  # ── Inbound A: binds to "proxy-group" & forwarded to a single frps server ───
   - type: socks5
     listen: "0.0.0.0:1081"
     username: "inbound-user"
@@ -34,14 +66,23 @@ inbounds:
     network: "tcp_udp"            # ◀ Enable UDP associate for SOCKS5
     filter:
       enabled: false
+    forward:
+      server: "frps-hk"           # ◀ Forward to remote server "frps-hk"
+      remote_port: 11081          # ◀ Expose on frps-hk remote port 11081
+      name: "hk-socks5-inbound"   # ◀ Optional custom proxy name registered on frps
 
-  # ── Inbound B: binds to "telegram-group" ─────────────────────────────────────
+  # ── Inbound B: binds to "telegram-group" & forwarded to multiple frps servers
   - type: shadowsocks
     listen: "0.0.0.0:8389"
     password: "another-password"
     method: "chacha20-ietf-poly1305"
     route: "telegram-group"       # ◀ Bound to "telegram-group" (failover: region-us → direct)
     network: "tcp_udp"            # ◀ Enable UDP proxying for Shadowsocks
+    forward:
+      - server: "frps-hk"
+        remote_port: 18389
+      - server: "frps-us"
+        remote_port: 18389
 
   - type: mtproto
     listen: "0.0.0.0:8443"
@@ -196,8 +237,8 @@ groups:
     unhealthy_ratio: 0.8
     hooks: ["notify_script"]
     members:
-      - "us-east-1"
-      - "us-west-1"
+      # Dynamically map all backends that start with 'us-'
+      - regex: "^us-.*"
 
   # Consistent Hashing Strategy: Routes traffic for the same domain to the same node.
   # Best for websites that require sticky sessions or to maximize CDN cache hits.

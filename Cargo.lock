@@ -2280,6 +2280,7 @@ dependencies = [
 name = "proxylb"
 version = "1.4.4"
 dependencies = [
+ "aes",
  "ahash",
  "anyhow",
  "arc-swap",
@@ -2303,6 +2304,8 @@ dependencies = [
  "parking_lot",
  "rand 0.10.2",
  "rcgen",
+ "regex",
+ "ring",
  "rusqlite",
  "rust-embed",
  "rustc-hash",

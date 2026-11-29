@@ -1,0 +1,16 @@
+{
+  "name": "ProxyLB Dashboard",
+  "short_name": "ProxyLB",
+  "description": "High-Performance SOCKS5 Proxy Load Balancer Dashboard",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#121212",
+  "theme_color": "#121212",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "192x192 512x512",
+      "type": "image/svg+xml"
+    }
+  ]
+}

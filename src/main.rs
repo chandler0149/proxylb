@@ -6,6 +6,7 @@
 mod backend;
 pub mod config;
 pub mod filter;
+pub mod frpc;
 pub mod health;
 pub mod hook;
 pub mod inbound;
@@ -328,11 +329,14 @@ async fn main_async(
 
     let inbound_cancel = CancellationToken::new();
     let mut worker_threads = Vec::new();
+    let mut worker_handle_rxs = Vec::with_capacity(worker_cores.len());
 
     for (i, &core_num) in worker_cores.iter().enumerate() {
         let pool = pool.clone();
         let config = config.clone();
         let cancel = inbound_cancel.clone();
+        let (rt_tx, rt_rx) = tokio::sync::oneshot::channel::<tokio::runtime::Handle>();
+        worker_handle_rxs.push(rt_rx);
 
         let mut local_uds_listeners = std::collections::HashMap::new();
         for (k, v) in &uds_listeners {
@@ -354,6 +358,7 @@ async fn main_async(
                     .enable_all()
                     .build()
                     .unwrap();
+                let _ = rt_tx.send(rt.handle().clone());
 
                 rt.block_on(async move {
                     let mut handles = Vec::new();
@@ -378,6 +383,7 @@ async fn main_async(
                                 password,
                                 route,
                                 network,
+                                ..
                             } => {
                                 let local_filter_manager = filter.as_ref().map(|f| {
                                     let mgr =
@@ -435,6 +441,7 @@ async fn main_async(
                                 tls: tls_cfg,
                                 route,
                                 network,
+                                ..
                             } => {
                                 let local_filter_manager = filter.as_ref().map(|f| {
                                     let mgr =
@@ -492,6 +499,7 @@ async fn main_async(
                                 username,
                                 password,
                                 route,
+                                ..
                             } => {
                                 let local_filter_manager = filter.as_ref().map(|f| {
                                     let mgr =
@@ -546,6 +554,7 @@ async fn main_async(
                                 tls: tls_cfg,
                                 filter,
                                 route,
+                                ..
                             } => {
                                 let local_filter_manager = filter.as_ref().map(|f| {
                                     let mgr =
@@ -618,6 +627,26 @@ async fn main_async(
         worker_threads.push(thread);
     }
 
+    // Collect runtime handles from all worker threads so frpc work connections
+    // are dispatched round-robin onto the dedicated worker cores.
+    let mut collected_worker_handles = Vec::with_capacity(worker_handle_rxs.len());
+    for rx in worker_handle_rxs {
+        if let Ok(h) = rx.await {
+            collected_worker_handles.push(h);
+        }
+    }
+    let worker_handles = std::sync::Arc::new(collected_worker_handles);
+
+    // Spawn frpc remote forwarding clients if configured.
+    let mut frpc_cancel = CancellationToken::new();
+    frpc::start_frpc_clients(
+        &config,
+        pool.clone(),
+        frpc_cancel.clone(),
+        &ancillary_handle,
+        worker_handles.clone(),
+    );
+
     // Keep a snapshot of the initial inbound config to detect unsupported
     // listener-address changes on reload (those require a restart).
     let initial_inbounds = config.all_inbounds();
@@ -641,14 +670,20 @@ async fn main_async(
                     &pool,
                     &mut health_cancel,
                     &mut adblock_cancel,
+                    &mut frpc_cancel,
                     &initial_inbounds,
                     &ancillary_handle,
+                    &worker_handles,
                     Some(hook_tx.clone()),
                 )
                 .await;
             }
         }
     }
+
+    // Stop frpc sessions before shutting down worker threads so no new work
+    // connections are dispatched onto exiting runtimes.
+    frpc_cancel.cancel();
 
     // Cancel all inbound accept loops and wait for them to exit.
     inbound_cancel.cancel();
@@ -677,8 +712,10 @@ async fn perform_hot_reload(
     pool: &backend::BackendPool,
     health_cancel: &mut CancellationToken,
     adblock_cancel: &mut CancellationToken,
+    frpc_cancel: &mut CancellationToken,
     initial_inbounds: &[config::InboundItemConfig],
     ancillary_handle: &tokio::runtime::Handle,
+    worker_handles: &std::sync::Arc<Vec<tokio::runtime::Handle>>,
     hook_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::hook::HookEvent>>,
 ) {
     let new_config = match config::Config::load(config_path) {
@@ -691,6 +728,17 @@ async fn perform_hot_reload(
 
     // Warn about inbound listener changes that require a restart.
     warn_if_inbounds_changed(initial_inbounds, &new_config.all_inbounds());
+
+    // Restart frpc clients with updated configuration.
+    frpc_cancel.cancel();
+    *frpc_cancel = CancellationToken::new();
+    frpc::start_frpc_clients(
+        &new_config,
+        pool.clone(),
+        frpc_cancel.clone(),
+        ancillary_handle,
+        worker_handles.clone(),
+    );
 
     // Update filter enabled state.
     pool.filter_manager.set_enabled(new_config.filter.enabled);

@@ -168,6 +168,7 @@ struct ApiResponse {
     memory: MemStats,
     cpu: CpuStats,
     inbounds: Vec<crate::backend::InboundStatsView>,
+    frpc: Vec<crate::backend::FrpcServerStatusView>,
     clients: Vec<crate::stats::ClientStatsView>,
     domains: Vec<crate::stats::DomainStatsView>,
     blocked_domains: Vec<crate::stats::DomainStatsView>,
@@ -188,6 +189,8 @@ pub fn create_router(pool: BackendPool) -> Router {
         .route("/api/status", get(api_status))
         .route("/api/backends/{name}/enable", post(api_enable_backend))
         .route("/api/backends/{name}/disable", post(api_disable_backend))
+        .route("/api/groups/{name}/enable", post(api_enable_group))
+        .route("/api/groups/{name}/disable", post(api_disable_group))
         .route(
             "/api/filter/items",
             axum::routing::get(api_get_items)
@@ -267,6 +270,40 @@ async fn api_disable_backend(
     }
 }
 
+/// POST /api/groups/:name/enable
+async fn api_enable_group(
+    State(pool): State<BackendPool>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    match pool.set_group_enabled(&name, true).await {
+        Ok(found) => {
+            if found {
+                axum::http::StatusCode::OK
+            } else {
+                axum::http::StatusCode::NOT_FOUND
+            }
+        }
+        Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// POST /api/groups/:name/disable
+async fn api_disable_group(
+    State(pool): State<BackendPool>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    match pool.set_group_enabled(&name, false).await {
+        Ok(found) => {
+            if found {
+                axum::http::StatusCode::OK
+            } else {
+                axum::http::StatusCode::NOT_FOUND
+            }
+        }
+        Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
 /// Run the web status server.
 pub async fn run_web_server(listen_addr: String, pool: BackendPool) -> anyhow::Result<()> {
     let app = create_router(pool);
@@ -313,6 +350,8 @@ mod tests {
             &FilterConfig::default(),
             tokio::runtime::Handle::current(),
             std::collections::HashSet::new(),
+            None,
+            None,
         )
         .unwrap();
 
@@ -348,6 +387,8 @@ mod tests {
             &FilterConfig::default(),
             tokio::runtime::Handle::current(),
             std::collections::HashSet::new(),
+            None,
+            None,
         )
         .unwrap();
 
@@ -378,6 +419,7 @@ async fn api_status(State(pool): State<BackendPool>) -> Json<ApiResponse> {
     let memory = get_memory_usage();
     let cpu = get_cpu_usage();
     let inbounds = pool.get_inbound_stats();
+    let frpc = pool.get_frpc_status();
     let clients = pool.client_manager.get_views();
 
     let engine = pool.filter_manager.engine.load();
@@ -400,6 +442,7 @@ async fn api_status(State(pool): State<BackendPool>) -> Json<ApiResponse> {
         memory,
         cpu,
         inbounds,
+        frpc,
         clients,
         domains,
         blocked_domains,

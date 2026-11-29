@@ -134,6 +134,50 @@ impl<S: crate::relay::AsRawStreamRef> crate::relay::AsRawStreamRef for PeekStrea
     }
 }
 
+pub fn parse_mtproto_secret(secret_hex: &str) -> anyhow::Result<[u8; MTPROTO_SECRET_BYTES]> {
+    let mut secret = [0u8; MTPROTO_SECRET_BYTES];
+    let decoded = (0..secret_hex.len())
+        .step_by(2)
+        .filter_map(|i| u8::from_str_radix(&secret_hex[i..i + 2], 16).ok())
+        .collect::<Vec<u8>>();
+    if decoded.len() == MTPROTO_SECRET_BYTES {
+        secret.copy_from_slice(&decoded);
+        Ok(secret)
+    } else {
+        anyhow::bail!("Invalid mtproto secret length, must be 32 hex chars")
+    }
+}
+
+pub async fn serve_mtproto_stream_prebuilt<S>(
+    stream: S,
+    client_id: crate::stats::ClientId,
+    pool: BackendPool,
+    stats: Arc<crate::backend::InboundStats>,
+    local_filter_manager: Option<Arc<crate::filter::FilterManager>>,
+    secret: [u8; MTPROTO_SECRET_BYTES],
+    route_idx: Option<usize>,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead
+        + tokio::io::AsyncWrite
+        + Unpin
+        + Send
+        + crate::relay::AsRawStreamRef
+        + 'static,
+{
+    handle_mtproto_connection(
+        stream,
+        client_id,
+        pool,
+        stats,
+        local_filter_manager,
+        secret,
+        SecureRandom::new(),
+        route_idx,
+    )
+    .await
+}
+
 async fn handle_mtproto_connection<S>(
     mut stream: S,
     client_id: crate::stats::ClientId,

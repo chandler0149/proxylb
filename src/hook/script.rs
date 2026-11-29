@@ -19,14 +19,15 @@ impl HookPlugin for ScriptPlugin {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             let arg = event.description();
+            let ts = event.timestamp().to_string();
             info!(
-                "Executing script hook: {} with arg: '{}'",
-                self.script_path, arg
+                "Executing script hook: {} with arg: '{}', timestamp: {}",
+                self.script_path, arg, ts
             );
 
             let path = self.script_path.clone();
             tokio::spawn(async move {
-                match Command::new(&path).arg(&arg).output().await {
+                match Command::new(&path).arg(&arg).arg(&ts).output().await {
                     Ok(out) => {
                         if out.status.success() {
                             let stdout_str = String::from_utf8_lossy(&out.stdout);

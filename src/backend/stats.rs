@@ -31,10 +31,19 @@ pub struct TrafficCounters {
     pub pool_stale: AtomicU64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct InboundForwardView {
+    pub server: String,
+    pub remote_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 pub struct InboundStats {
     pub name: String,
     pub listen: String,
     pub inbound_type: String,
+    pub forwards: parking_lot::Mutex<Vec<InboundForwardView>>,
     pub total_connections: AtomicU64,
     pub active_connections: AtomicI64,
     pub tx_bytes: AtomicU64,
@@ -46,8 +55,56 @@ pub struct InboundStatsView {
     pub name: String,
     pub listen: String,
     pub inbound_type: String,
+    #[serde(default)]
+    pub forwards: Vec<InboundForwardView>,
     pub total_connections: u64,
     pub active_connections: i64,
     pub tx_bytes: u64,
     pub rx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FrpcProxyStatusView {
+    pub proxy_name: String,
+    pub remote_port: u16,
+    pub inbound_listen: String,
+    pub inbound_type: String,
+    pub registered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct FrpcRuntimeCounters {
+    pub pool_hits: AtomicU64,
+    pub pool_misses: AtomicU64,
+    pub active_work_conns: AtomicI64,
+    pub total_work_conns: AtomicU64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FrpcServerStatusView {
+    pub name: String,
+    pub endpoint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    pub connected: bool,
+    pub tcp_mux: bool,
+    pub tls: bool,
+    pub pool_count: usize,
+    pub pool_hits: u64,
+    pub pool_misses: u64,
+    pub active_work_conns: i64,
+    pub total_work_conns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub proxies: Vec<FrpcProxyStatusView>,
+    #[serde(skip)]
+    pub runtime_counters: std::sync::Arc<FrpcRuntimeCounters>,
 }
