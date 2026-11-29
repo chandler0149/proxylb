@@ -1,15 +1,15 @@
-# ProxyLB Worker Core Logic 性能分析
+# RaptorLB Worker Core Logic 性能分析
 
-本文档分析了 ProxyLB Worker 核心逻辑中实现的性能特性和优化方案。系统的整体设计高度侧重于零拷贝（Zero-Copy）数据传输、无锁（Lock-Free）并发以及最小化堆内存分配，从而完美支持极限并发负载。
+本文档分析了 RaptorLB Worker 核心逻辑中实现的性能特性和优化方案。系统的整体设计高度侧重于零拷贝（Zero-Copy）数据传输、无锁（Lock-Free）并发以及最小化堆内存分配，从而完美支持极限并发负载。
 
 ## 1. 线程架构与 CPU 核心绑定 (Core Affinity)
 
-ProxyLB 采用了精心划分的线程模型，确保核心数据面（Data Plane）永远不会因为控制面（Control Plane）的操作而发生饥饿：
+RaptorLB 采用了精心划分的线程模型，确保核心数据面（Data Plane）永远不会因为控制面（Control Plane）的操作而发生饥饿：
 
 * **Current-Thread Tokio 运行时:** 引擎没有使用单一的多线程 Tokio 运行时，而是生成了多个独立的操作系统线程，每个线程独立运行一个 `tokio::runtime::Builder::new_current_thread()` 事件循环（参考 [`src/main.rs`](./src/main.rs)）。这彻底消除了 Tokio 工作窃取（Work-Stealing）带来的开销，以及热路径（Hotpath）上的跨线程同步消耗。
 * **显式的核心绑定 (Core Affinity):** Worker 线程通过 `core_affinity` 被直接绑定到特定的 CPU 核心上。这最大化了 L1/L2 缓存的局部性，并降低了操作系统的上下文切换开销（参考 [`src/main.rs`](./src/main.rs)）。
 * **分离的辅助运行时 (Ancillary Runtime):** 控制面任务（如后台健康检查、后端连接池填充、指标聚合等）均在专门的 `ancillary_runtime` 线程上执行。
-* **延迟的 FD 关闭 (`proxylb-fd-closer`):** TCP 套接字的销毁和 `close(2)` 系统调用通过无锁的 `flume` 通道和 `defer_drop` 机制被卸载到专门的 OS 线程中。这确保了 Worker 事件循环绝不会被套接字关闭过程阻塞（参考 [`src/relay.rs`](./src/relay.rs)）。
+* **延迟的 FD 关闭 (`raptorlb-fd-closer`):** TCP 套接字的销毁和 `close(2)` 系统调用通过无锁的 `flume` 通道和 `defer_drop` 机制被卸载到专门的 OS 线程中。这确保了 Worker 事件循环绝不会被套接字关闭过程阻塞（参考 [`src/relay.rs`](./src/relay.rs)）。
 
 ## 2. 无锁路由与调度器优化
 
@@ -29,7 +29,7 @@ ProxyLB 采用了精心划分的线程模型，确保核心数据面（Data Plan
 
 中继 (Relay) 循环是系统最关键的热路径，经过了重度优化以避免数据复制和内存分配：
 
-* **Linux 零拷贝 `splice(2)`:** 在两个原始套接字（TCP 或 Unix 域套接字 UDS）之间中继时，ProxyLB 利用 Linux 的 `splice` 系统调用直接在内核空间移动数据，无需将其复制到用户空间（参考 [`src/relay.rs`](./src/relay.rs) 中的 `splice_bidirectional_with_pipes`）。
+* **Linux 零拷贝 `splice(2)`:** 在两个原始套接字（TCP 或 Unix 域套接字 UDS）之间中继时，RaptorLB 利用 Linux 的 `splice` 系统调用直接在内核空间移动数据，无需将其复制到用户空间（参考 [`src/relay.rs`](./src/relay.rs) 中的 `splice_bidirectional_with_pipes`）。
 * **预分配 1MB 管道:** 为了最大化 `splice` 的吞吐量，引擎使用 `fcntl` (`F_SETPIPE_SZ`) 创建并积极扩展预分配管道的容量至 1MB。这显著降低了 `splice` 系统调用的触发频率（参考 [`src/relay.rs`](./src/relay.rs) 中的 `create_preallocated_pipes`）。
 * **无锁缓冲池 (回退机制):** 当无法使用 `splice` 时，系统将使用自定义的 `LargeBidirectionalCopy` 状态机。它会从无锁的 `crossbeam_queue::ArrayQueue<Box<[u8]>>` (`BUFFER_POOL`) 中提取 64KB 的传输缓冲区。这防止了系统在每个连接上产生两次堆分配（参考 [`src/relay.rs`](./src/relay.rs)）。
 * **栈分配的计数器 (`StackVec`):** 流量计数器的引用通过固定容量的栈分配向量 (`StackVec<'a, 4>`) 传递到中继循环中，彻底避免了 Vector 带来的额外堆分配（参考 [`src/relay.rs`](./src/relay.rs)）。

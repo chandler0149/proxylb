@@ -1,13 +1,13 @@
-# ProxyLB RESTful API Documentation
+# RaptorLB RESTful API Documentation
 
-ProxyLB provides a built-in HTTP server to monitor status in real-time, toggle backends and inbounds dynamically, and manage AdBlock filter rules.
+RaptorLB provides a built-in HTTP server to monitor status in real-time, toggle backends and inbounds dynamically, and manage AdBlock filter rules.
 
 By default, the Web API can listen on a TCP port or a Unix Domain Socket (UDS). Configure this in your `config.yaml` under the `web` section:
 
 ```yaml
 web:
   enabled: true
-  listen: "0.0.0.0:9090" # or "unix:///var/run/proxylb-web.sock"
+  listen: "0.0.0.0:9090" # or "unix:///var/run/raptorlb-web.sock"
 ```
 
 ---
@@ -21,7 +21,7 @@ Returns basic API information and version.
 ```json
 {
   "status": "ok",
-  "name": "ProxyLB API",
+  "name": "RaptorLB API",
   "version": "1.4.0-abcdef"
 }
 ```

@@ -4,7 +4,7 @@ import './App.css';
 
 function App() {
   const [apiHost, setApiHost] = useState(() => {
-    return localStorage.getItem('proxylb_api_host') || window.location.origin;
+    return localStorage.getItem('raptorlb_api_host') || window.location.origin;
   });
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
@@ -38,7 +38,7 @@ function App() {
   const handleApiHostChange = (e) => {
     const val = e.target.value;
     setApiHost(val);
-    localStorage.setItem('proxylb_api_host', val);
+    localStorage.setItem('raptorlb_api_host', val);
   };
 
   // Utility: push a new entry into a fixed-length rolling history array.
@@ -163,7 +163,7 @@ function App() {
       setError(null);
     } catch (err) {
       console.error('Fetch failed:', err);
-      setError(`Failed to connect to ProxyLB API at ${apiHost}. Make sure the server is running and CORS is enabled.`);
+      setError(`Failed to connect to RaptorLB API at ${apiHost}. Make sure the server is running and CORS is enabled.`);
     } finally {
       setLoading(false);
     }
@@ -348,7 +348,7 @@ function App() {
       <div className="container" style={{ justifyContent: 'center', alignItems: 'center', height: '80vh' }}>
         <div className="refresh-badge">
           <span className="refresh-dot"></span>
-          Loading ProxyLB dashboard...
+          Loading RaptorLB dashboard...
         </div>
       </div>
     );
@@ -629,7 +629,7 @@ function App() {
       {/* Header controls & config */}
       <div className="header">
         <div className="header-title-area">
-          <h1>⚡ ProxyLB Status</h1>
+          <h1>🦖 RaptorLB Status</h1>
           <div className="subtitle">High-Performance SOCKS5 Proxy Load Balancer & Failover Management</div>
         </div>
         <div className="header-controls">

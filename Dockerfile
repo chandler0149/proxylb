@@ -22,7 +22,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # Copy Rust backend binary (now contains the bundled frontend)
-COPY --from=backend-builder /usr/src/app/target/release/proxylb /usr/local/bin/proxylb
+COPY --from=backend-builder /usr/src/app/target/release/raptorlb /usr/local/bin/raptorlb
 
-WORKDIR /etc/proxylb
-ENTRYPOINT ["/usr/local/bin/proxylb", "-c", "config.yaml", "run"]
+WORKDIR /etc/raptorlb
+ENTRYPOINT ["/usr/local/bin/raptorlb", "-c", "config.yaml", "run"]

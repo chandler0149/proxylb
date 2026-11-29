@@ -1,4 +1,4 @@
-# ProxyLB
+# RaptorLB
 
 [English](README_en.md) | [简体中文](README.md)
 
@@ -27,7 +27,7 @@ High-performance proxy load balancer written in Rust. Supports SOCKS5, Shadowsoc
 - **Global Fallback:** Any inbound without an explicit route uses the global `failover_order`. Internal group strategies are fully preserved (e.g., a WRR group inside `failover_order` still distributes by weight).
 
 ### Operations
-- **Subcommand CLI:** Use standard CLI subcommands (e.g., `proxylb run -c config.yaml`).
+- **Subcommand CLI:** Use standard CLI subcommands (e.g., `raptorlb run -c config.yaml`).
 - **Zero-Downtime Reload:** Send `SIGHUP` to reload configurations without dropping active sessions.
 - **Network Awareness:** Automatically reprobes when link or gateway changes are detected.
 - **Embedded Web Dashboard:** A zero-dependency React Web UI compiled directly into the binary, featuring real-time bandwidth time-series charts, client tracking, and backend latency metrics. See [REST API Documentation](./restapi.md).
@@ -38,9 +38,9 @@ High-performance proxy load balancer written in Rust. Supports SOCKS5, Shadowsoc
 
 ## ⚡ Performance
 
-👉 Deep Dive: [ProxyLB Worker Core Logic Performance Analysis](performance_en.md)
+👉 Deep Dive: [RaptorLB Worker Core Logic Performance Analysis](performance_en.md)
 
-ProxyLB is built for maximum throughput and low latency:
+RaptorLB is built for maximum throughput and low latency:
 
 - **Zero-Copy Relay:** Uses Linux `splice(2)` to bypass userspace for unencrypted connections. Encrypted relays use optimized buffer manipulation.
 - **Pre-warmed Connection Pools:** Background out-of-band handshakes keep hot-path latency minimal.
@@ -59,7 +59,7 @@ Tested on a Debian 13 guest via Parallels Desktop on macOS 14 (M3 Macbook Air).
 | **UDS** | **~37,485** |
 | **TCP** | **~15,346** |
 
-ProxyLB handles tens of thousands of connections per second on a single core.
+RaptorLB handles tens of thousands of connections per second on a single core.
 
 ---
 
@@ -67,11 +67,11 @@ ProxyLB handles tens of thousands of connections per second on a single core.
 
 ### Scenario 1: Reliable Proxy Gateway
 
-Deploy ProxyLB as a unified SOCKS5/Shadowsocks entry point in front of local proxy clients like `sing-box`, `hysteria`, or `mihomo`.
+Deploy RaptorLB as a unified SOCKS5/Shadowsocks entry point in front of local proxy clients like `sing-box`, `hysteria`, or `mihomo`.
 
 **Deployment Options:**
-- **Distributed Deployment:** Run ProxyLB on a public cloud server, routing traffic through WireGuard to a home server running `sing-box`/`hysteria`. ProxyLB's connection pool hides the handshake latency to the home server.
-- **Local Deployment (UDS):** Run ProxyLB and `sing-box` on the same router. They communicate via Unix Domain Sockets (UDS), bypassing the network stack for better performance. Use `frp` to expose ProxyLB's UDS inbound to the public internet for remote access, while local devices connect to its local SOCKS5 port.
+- **Distributed Deployment:** Run RaptorLB on a public cloud server, routing traffic through WireGuard to a home server running `sing-box`/`hysteria`. RaptorLB's connection pool hides the handshake latency to the home server.
+- **Local Deployment (UDS):** Run RaptorLB and `sing-box` on the same router. They communicate via Unix Domain Sockets (UDS), bypassing the network stack for better performance. Use `frp` to expose RaptorLB's UDS inbound to the public internet for remote access, while local devices connect to its local SOCKS5 port.
 
 *(Note: The official `sing-box` and `hysteria` do not natively support UDS. Use modified versions with UDS support: [sing-box](https://github.com/chandler0149/sing-box) and [hysteria](https://github.com/chandler0149/hysteria)).*
 
@@ -80,7 +80,7 @@ Deploy ProxyLB as a unified SOCKS5/Shadowsocks entry point in front of local pro
 Route different inbound protocols to specific backend groups.
 
 ```text
-    [ Inbounds ]                                   [ ProxyLB Routing ]                          [ Backends ]
+    [ Inbounds ]                                   [ RaptorLB Routing ]                          [ Backends ]
 
                   |                                                                             +----------+
     Shadowsocks   |                                   +------------------+                      |          |
@@ -91,7 +91,7 @@ Route different inbound protocols to specific backend groups.
                   |         +---+-----+         |                                               +----------+
     SOCKS5        |         |         |         |     +------------------+                      |          |
     (no route)    +-------->|         |---------+---->| Global Fallback  |--------------------->| hysteria |-->
---------------------------->| ProxyLB |         |     | (failover)       |                      |          |
+--------------------------->| RaptorLB |         |     | (failover)       |                      |          |
                   +-------->|         |---------+     +------------------+                      +----------+
                   |         |         |         |              ^
     HTTP          |         +---+-----+         |              |
@@ -112,14 +112,14 @@ Route different inbound protocols to specific backend groups.
 frpc:
   - name: "frps-hk"
     endpoint: "frps-hk.example.com:7000"
-    user: "proxylb-hk"          # Optional: frpc user (sent in Login & prefixed to proxy names as "<user>.<name>")
+    user: "raptorlb-hk"          # Optional: frpc user (sent in Login & prefixed to proxy names as "<user>.<name>")
     key: "my-frps-auth-token"
     pool_count: 5
     tcp_mux: true
     tls: false
   - name: "frps-us"
     endpoint: "frps-us.example.com:7000"
-    user: "proxylb-us"
+    user: "raptorlb-us"
     key: "another-frps-token"
     pool_count: 8
     tcp_mux: true
@@ -215,7 +215,7 @@ advanced:
 hooks:
   - name: "tg_bot"
     type: script
-    script_path: "/var/lib/proxylb/tg_bot.sh"
+    script_path: "/var/lib/raptorlb/tg_bot.sh"
 
 # You can bind hooks to specific backends:
 # backends:
@@ -237,10 +237,10 @@ hooks:
 cargo build --release
 
 # Run
-./target/release/proxylb run -c config.yaml
+./target/release/raptorlb run -c config.yaml
 
 # Hot reload (no dropped connections)
-kill -SIGHUP $(pgrep proxylb)
+kill -SIGHUP $(pgrep raptorlb)
 
 # Benchmark
 make bench
@@ -251,8 +251,8 @@ make bench
 ## 🐳 Docker
 
 ```bash
-docker build -t proxylb .
-docker run -v $(pwd)/config.yaml:/config.yaml proxylb
+docker build -t raptorlb .
+docker run -v $(pwd)/config.yaml:/config.yaml raptorlb
 ```
 
 ---

@@ -1,6 +1,6 @@
 {
-  "name": "ProxyLB Dashboard",
-  "short_name": "ProxyLB",
+  "name": "RaptorLB Dashboard",
+  "short_name": "RaptorLB",
   "description": "High-Performance SOCKS5 Proxy Load Balancer Dashboard",
   "start_url": ".",
   "display": "standalone",

@@ -8,7 +8,7 @@
 //! - Pre-established connection pool (`flume` bounded channel + background refill task)
 //!   for low-latency work connections (no P2P/xtcp mode; strictly server-forwarded work connections)
 //! - Automatic reconnection, heartbeat Ping/Pong, and dynamic work connection dispatch
-//!   directly into local ProxyLB inbound protocol handlers.
+//!   directly into local RaptorLB inbound protocol handlers.
 
 use std::collections::HashMap;
 use std::io;
@@ -1354,7 +1354,7 @@ async fn connect_frps_transport(
 ///
 /// Control sessions run on `ctrl_handle`, while each forwarded work connection
 /// (`handle_work_connection` + inbound protocol dispatch & relay) is scheduled
-/// round-robin onto `worker_handles` (`proxylb-worker-*` threads).
+/// round-robin onto `worker_handles` (`raptorlb-worker-*` threads).
 pub fn start_frpc_clients(
     config: &Config,
     pool: BackendPool,
@@ -1400,7 +1400,7 @@ pub fn start_frpc_clients(
                 let base_name = fwd
                     .name
                     .clone()
-                    .unwrap_or_else(|| format!("proxylb-{}-{}-{}", proto_short, idx, fwd.remote_port));
+                    .unwrap_or_else(|| format!("raptorlb-{}-{}-{}", proto_short, idx, fwd.remote_port));
                 let proxy_name = if let Some(user) = servers
                     .iter()
                     .find(|s| s.name == fwd.server)
@@ -2154,7 +2154,7 @@ mod tests {
         };
         let handler = Arc::new(PrebuiltInboundHandler::from_config(&inbound_cfg, &pool).unwrap());
         let proxies = vec![ForwardedProxyEntry {
-            proxy_name: "proxylb-socks5-0-11081".to_string(),
+            proxy_name: "raptorlb-socks5-0-11081".to_string(),
             remote_port: 11081,
             inbound: inbound_cfg,
             handler,
@@ -2203,7 +2203,7 @@ mod tests {
         // Send multiple messages of varying lengths crossing 16-byte AES block boundaries
         let msg1 = ReqWorkConnMsg {};
         let msg2 = NewProxyMsg {
-            proxy_name: "proxylb-socks5-0-11081".to_string(),
+            proxy_name: "raptorlb-socks5-0-11081".to_string(),
             proxy_type: "tcp".to_string(),
             remote_port: 11081,
             ..Default::default()
@@ -2222,7 +2222,7 @@ mod tests {
         let (t2, p2) = read_frp_raw_msg(&mut reader).await.unwrap();
         assert_eq!(t2, MSG_TYPE_NEW_PROXY);
         let decoded: NewProxyMsg = serde_json::from_slice(&p2).unwrap();
-        assert_eq!(decoded.proxy_name, "proxylb-socks5-0-11081");
+        assert_eq!(decoded.proxy_name, "raptorlb-socks5-0-11081");
         assert_eq!(decoded.remote_port, 11081);
 
         // Also verify reverse direction with tiny 1-byte reads

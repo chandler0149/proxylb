@@ -1,4 +1,4 @@
-//! ProxyLB — A high-performance SOCKS5 proxy load balancer.
+//! RaptorLB — A high-performance SOCKS5 proxy load balancer.
 //!
 //! Accepts SOCKS5 and Shadowsocks inbound connections, forwards them through
 //! an ordered list of SOCKS5h backends with health checking and failover.
@@ -33,15 +33,15 @@ use clap::Parser;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
-/// ProxyLB — SOCKS5 Proxy Load Balancer with Shadowsocks support.
+/// RaptorLB — SOCKS5 Proxy Load Balancer with Shadowsocks support.
 #[derive(Parser, Debug)]
-#[command(name = "proxylb", version = concat!(env!("CARGO_PKG_VERSION"), "-", env!("GIT_HASH")), about)]
+#[command(name = "raptorlb", version = concat!(env!("CARGO_PKG_VERSION"), "-", env!("GIT_HASH")), about)]
 struct Args {
     /// Path to the YAML configuration file.
     #[arg(short, long, default_value = "config.yaml")]
     config: PathBuf,
 
-    /// Log level (e.g. "info", "debug", "trace", "proxylb=debug").
+    /// Log level (e.g. "info", "debug", "trace", "raptorlb=debug").
     #[arg(short, long, default_value = "info")]
     log_level: String,
 
@@ -90,7 +90,7 @@ fn main() -> anyhow::Result<()> {
         Some(init_tracing(&args.log_level, &ancillary_cores))
     };
 
-    tracing::info!("ProxyLB starting...");
+    tracing::info!("RaptorLB starting...");
     tracing::info!(backends = config.backends.len(), "configuration loaded");
 
     #[cfg(unix)]
@@ -105,7 +105,7 @@ fn main() -> anyhow::Result<()> {
     // Builder for ancillary runtime.
     let mut ancillary_builder = tokio::runtime::Builder::new_multi_thread();
     ancillary_builder.enable_all();
-    ancillary_builder.thread_name("proxylb-ancillary");
+    ancillary_builder.thread_name("raptorlb-ancillary");
     if let Some(ref cores) = ancillary_cores {
         if !cores.is_empty() {
             let next_core_idx = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -113,7 +113,7 @@ fn main() -> anyhow::Result<()> {
             ancillary_builder.on_thread_start(move || {
                 let thread = std::thread::current();
                 let name = thread.name().unwrap_or("");
-                if name.starts_with("proxylb-ancillary") {
+                if name.starts_with("raptorlb-ancillary") {
                     let idx = next_core_idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if let Some(&core_num) = cores.get(idx % cores.len()) {
                         if let Some(core_ids) = core_affinity::get_core_ids() {
@@ -217,7 +217,7 @@ async fn main_async(
         .unwrap_or("/var/lib")
         .trim_end_matches('/')
         .to_string()
-        + "/proxylb.db";
+        + "/raptorlb.db";
 
     let (hook_tx, hook_rx) = tokio::sync::mpsc::unbounded_channel();
 
@@ -346,7 +346,7 @@ async fn main_async(
         }
 
         let thread = std::thread::Builder::new()
-            .name(format!("proxylb-worker-{}", i))
+            .name(format!("raptorlb-worker-{}", i))
             .spawn(move || {
                 if let Some(core_ids) = core_affinity::get_core_ids() {
                     if let Some(core_id) = core_ids.into_iter().find(|c| c.id == core_num) {
@@ -389,7 +389,7 @@ async fn main_async(
                                     let mgr =
                                         std::sync::Arc::new(crate::filter::FilterManager::new(
                                             f,
-                                            Some("/var/lib/proxylb.db"),
+                                            Some("/var/lib/raptorlb.db"),
                                         ));
                                     let cancel_for_filter = cancel_clone.clone();
                                     let pool_for_filter = inbound_pool.clone();
@@ -447,7 +447,7 @@ async fn main_async(
                                     let mgr =
                                         std::sync::Arc::new(crate::filter::FilterManager::new(
                                             f,
-                                            Some("/var/lib/proxylb.db"),
+                                            Some("/var/lib/raptorlb.db"),
                                         ));
                                     let cancel_for_filter = cancel_clone.clone();
                                     let pool_for_filter = inbound_pool.clone();
@@ -505,7 +505,7 @@ async fn main_async(
                                     let mgr =
                                         std::sync::Arc::new(crate::filter::FilterManager::new(
                                             f,
-                                            Some("/var/lib/proxylb.db"),
+                                            Some("/var/lib/raptorlb.db"),
                                         ));
                                     let cancel_for_filter = cancel_clone.clone();
                                     let pool_for_filter = inbound_pool.clone();
@@ -560,7 +560,7 @@ async fn main_async(
                                     let mgr =
                                         std::sync::Arc::new(crate::filter::FilterManager::new(
                                             f,
-                                            Some("/var/lib/proxylb.db"),
+                                            Some("/var/lib/raptorlb.db"),
                                         ));
                                     let cancel_for_filter = cancel_clone.clone();
                                     let pool_for_filter = inbound_pool.clone();
@@ -651,7 +651,7 @@ async fn main_async(
     // listener-address changes on reload (those require a restart).
     let initial_inbounds = config.all_inbounds();
 
-    tracing::info!("ProxyLB is running. Send SIGHUP to reload config, Ctrl+C to stop.");
+    tracing::info!("RaptorLB is running. Send SIGHUP to reload config, Ctrl+C to stop.");
 
     // Set up SIGHUP listener (Unix-only).
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
@@ -702,7 +702,7 @@ async fn main_async(
         handle.abort();
     }
 
-    tracing::info!("ProxyLB stopped.");
+    tracing::info!("RaptorLB stopped.");
     Ok(())
 }
 

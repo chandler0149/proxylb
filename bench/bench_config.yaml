@@ -8,7 +8,7 @@ inbounds:
   - type: socks5
     listen: "127.0.0.1:1081"
   - type: socks5
-    listen: "unix:///tmp/proxylb_bench.sock"
+    listen: "unix:///tmp/raptorlb_bench.sock"
 
 backends:
   - type: socks5

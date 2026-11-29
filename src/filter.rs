@@ -584,7 +584,7 @@ mod imp {
             let request = format!(
                 "GET {} HTTP/1.1\r\n\
              Host: {}\r\n\
-             User-Agent: proxylb/1.2.0\r\n\
+             User-Agent: raptorlb/1.2.0\r\n\
              Connection: close\r\n\r\n",
                 path_with_query, host
             );

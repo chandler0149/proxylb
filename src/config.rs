@@ -1,4 +1,4 @@
-//! Configuration types for proxylb.
+//! Configuration types for raptorlb.
 //!
 //! Parsed from a YAML config file. Supports SOCKS5 and Shadowsocks inbound
 //! listeners, an ordered list of SOCKS5h backends (TCP or Unix domain socket),
@@ -1210,7 +1210,7 @@ backends:
         let yaml = r#"
 inbounds:
   - type: socks5
-    listen: "unix:///tmp/proxylb-socks.sock"
+    listen: "unix:///tmp/raptorlb-socks.sock"
 backends:
   - type: direct
     name: "direct-out"
@@ -1221,7 +1221,7 @@ backends:
         assert_eq!(inbounds.len(), 1);
         match &inbounds[0] {
             InboundItemConfig::Socks5 { listen, .. } => {
-                assert_eq!(listen, "unix:///tmp/proxylb-socks.sock");
+                assert_eq!(listen, "unix:///tmp/raptorlb-socks.sock");
             }
             _ => panic!("Expected Socks5 inbound"),
         }
@@ -1232,7 +1232,7 @@ backends:
         let yaml = r#"
 inbounds:
   - type: shadowsocks
-    listen: "unix:///tmp/proxylb-ss.sock"
+    listen: "unix:///tmp/raptorlb-ss.sock"
     password: "pass"
     method: "chacha20-ietf-poly1305"
 backends:
@@ -1250,7 +1250,7 @@ backends:
                 method,
                 ..
             } => {
-                assert_eq!(listen, "unix:///tmp/proxylb-ss.sock");
+                assert_eq!(listen, "unix:///tmp/raptorlb-ss.sock");
                 assert_eq!(password, "pass");
                 assert_eq!(method, "chacha20-ietf-poly1305");
             }
@@ -1263,7 +1263,7 @@ backends:
         let yaml = r#"
 inbounds:
   - type: http
-    listen: "unix:///tmp/proxylb-http.sock"
+    listen: "unix:///tmp/raptorlb-http.sock"
 backends:
   - type: direct
     name: "direct-out"
@@ -1274,7 +1274,7 @@ backends:
         assert_eq!(inbounds.len(), 1);
         match &inbounds[0] {
             InboundItemConfig::Http { listen, .. } => {
-                assert_eq!(listen, "unix:///tmp/proxylb-http.sock");
+                assert_eq!(listen, "unix:///tmp/raptorlb-http.sock");
             }
             _ => panic!("Expected HTTP inbound"),
         }

@@ -158,7 +158,7 @@ where
 
         if !auth_ok {
             tracing::debug!(client = %client_id, "HTTP Proxy Authentication failed");
-            let _ = client_stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"ProxyLB\"\r\nConnection: close\r\n\r\n").await;
+            let _ = client_stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"RaptorLB\"\r\nConnection: close\r\n\r\n").await;
             return Ok(());
         }
     }

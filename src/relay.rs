@@ -140,13 +140,13 @@ pub fn init_deferred_dropper(closer_core: Option<usize>) {
     let _ = STREAM_DROP_TX.set(tx);
 
     std::thread::Builder::new()
-        .name("proxylb-fd-closer".into())
+        .name("raptorlb-fd-closer".into())
         .spawn(move || {
             if let Some(core_num) = closer_core {
                 if let Some(core_ids) = core_affinity::get_core_ids() {
                     if let Some(core_id) = core_ids.into_iter().find(|c| c.id == core_num) {
                         if core_affinity::set_for_current(core_id) {
-                            tracing::info!("proxylb-fd-closer pinned to CPU core {}", core_num);
+                            tracing::info!("raptorlb-fd-closer pinned to CPU core {}", core_num);
                         }
                     }
                 }
