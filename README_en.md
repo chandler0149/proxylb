@@ -112,12 +112,14 @@ Route different inbound protocols to specific backend groups.
 frpc:
   - name: "frps-hk"
     endpoint: "frps-hk.example.com:7000"
+    user: "proxylb-hk"          # Optional: frpc user (sent in Login & prefixed to proxy names as "<user>.<name>")
     key: "my-frps-auth-token"
     pool_count: 5
     tcp_mux: true
     tls: false
   - name: "frps-us"
     endpoint: "frps-us.example.com:7000"
+    user: "proxylb-us"
     key: "another-frps-token"
     pool_count: 8
     tcp_mux: true

@@ -112,12 +112,14 @@ ProxyLB 为最大吞吐量和极低延迟而生：
 frpc:
   - name: "frps-hk"
     endpoint: "frps-hk.example.com:7000"
+    user: "proxylb-hk"          # 可选：frpc 用户名（用于 Login 及代理名前缀 "<user>.<name>"）
     key: "my-frps-auth-token"
     pool_count: 5
     tcp_mux: true
     tls: false
   - name: "frps-us"
     endpoint: "frps-us.example.com:7000"
+    user: "proxylb-us"
     key: "another-frps-token"
     pool_count: 8
     tcp_mux: true

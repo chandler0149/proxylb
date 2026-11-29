@@ -921,7 +921,7 @@ function App() {
                         {srv.tls && <span className="inbound-badge shadowsocks" style={{ fontSize: '0.68rem', padding: '2px 7px' }}>tls</span>}
                       </div>
                       <div className="inbound-address truncate-text" title={srv.endpoint} style={{ marginTop: '4px' }}>
-                        Endpoint: {srv.endpoint}
+                        Endpoint: {srv.endpoint}{srv.user ? ` • User: ${srv.user}` : ''}
                       </div>
                       <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '4px', fontFamily: 'var(--font-mono)' }}>
                         Forwards: {registeredCount}/{totalProxies} active • Pool: {srv.pool_count}

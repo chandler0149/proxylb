@@ -12,15 +12,19 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aes::Aes128;
+use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use anyhow::{Context as _, Result};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use md5::{Digest, Md5};
+use ring::rand::{SecureRandom, SystemRandom};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -223,6 +227,256 @@ where
         reader.read_exact(&mut payload).await?;
     }
     Ok((msg_type, payload))
+}
+
+// ─── FRP Control Stream AES-128-CFB Encryption (fatedier/golib/crypto) ───────
+
+const FRP_CRYPTO_DEFAULT_SALT: &[u8] = b"frp";
+const FRP_CRYPTO_PBKDF2_ITERATIONS: u32 = 64;
+
+/// Derive the 16-byte AES-128 key used by `fatedier/golib/crypto`:
+/// `pbkdf2.Key([]byte(token), []byte("frp"), 64, 16, sha1.New)`
+pub fn derive_frp_crypto_key(token: Option<&str>) -> [u8; 16] {
+    let mut key = [0u8; 16];
+    let password = token.unwrap_or("").as_bytes();
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA1,
+        NonZeroU32::new(FRP_CRYPTO_PBKDF2_ITERATIONS).unwrap(),
+        FRP_CRYPTO_DEFAULT_SALT,
+        password,
+        &mut key,
+    );
+    key
+}
+
+/// Full-block AES-128-CFB stream cipher matching Go's `crypto/cipher.NewCFBEncrypter`
+/// and `crypto/cipher.NewCFBDecrypter` byte-for-byte across arbitrary chunk sizes.
+struct Aes128Cfb {
+    cipher: Aes128,
+    next: [u8; 16],
+    out: [u8; 16],
+    out_used: usize,
+    decrypt: bool,
+}
+
+impl Aes128Cfb {
+    fn new(key: &[u8; 16], iv: &[u8; 16], decrypt: bool) -> Self {
+        Self {
+            cipher: Aes128::new(GenericArray::from_slice(key)),
+            next: *iv,
+            out: [0u8; 16],
+            out_used: 16,
+            decrypt,
+        }
+    }
+
+    fn apply_in_place(&mut self, mut buf: &mut [u8]) {
+        while !buf.is_empty() {
+            if self.out_used == 16 {
+                let mut block = GenericArray::clone_from_slice(&self.next);
+                self.cipher.encrypt_block(&mut block);
+                self.out.copy_from_slice(&block);
+                self.out_used = 0;
+            }
+            let n = std::cmp::min(buf.len(), 16 - self.out_used);
+            let (chunk, rest) = buf.split_at_mut(n);
+            if self.decrypt {
+                self.next[self.out_used..self.out_used + n].copy_from_slice(chunk);
+                for i in 0..n {
+                    chunk[i] ^= self.out[self.out_used + i];
+                }
+            } else {
+                for i in 0..n {
+                    chunk[i] ^= self.out[self.out_used + i];
+                }
+                self.next[self.out_used..self.out_used + n].copy_from_slice(chunk);
+            }
+            self.out_used += n;
+            buf = rest;
+        }
+    }
+}
+
+enum FrpCryptoReadState {
+    ReadingIv {
+        key: [u8; 16],
+        iv: [u8; 16],
+        pos: usize,
+    },
+    Ready(Aes128Cfb),
+}
+
+struct FrpCryptoReader<R> {
+    inner: R,
+    state: FrpCryptoReadState,
+}
+
+impl<R> FrpCryptoReader<R> {
+    fn new(inner: R, key: [u8; 16]) -> Self {
+        Self {
+            inner,
+            state: FrpCryptoReadState::ReadingIv {
+                key,
+                iv: [0u8; 16],
+                pos: 0,
+            },
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for FrpCryptoReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            match &mut this.state {
+                FrpCryptoReadState::ReadingIv { key, iv, pos } => {
+                    while *pos < 16 {
+                        let mut iv_buf = ReadBuf::new(&mut iv[*pos..]);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut iv_buf) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Ok(())) => {
+                                let n = iv_buf.filled().len();
+                                if n == 0 {
+                                    if *pos == 0 {
+                                        return Poll::Ready(Ok(()));
+                                    } else {
+                                        return Poll::Ready(Err(io::Error::new(
+                                            io::ErrorKind::UnexpectedEof,
+                                            "EOF while reading frp crypto IV",
+                                        )));
+                                    }
+                                }
+                                *pos += n;
+                            }
+                        }
+                    }
+                    let cfb = Aes128Cfb::new(key, iv, true);
+                    this.state = FrpCryptoReadState::Ready(cfb);
+                }
+                FrpCryptoReadState::Ready(cfb) => {
+                    let before = buf.filled().len();
+                    match Pin::new(&mut this.inner).poll_read(cx, buf) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let filled = buf.filled_mut();
+                            if filled.len() > before {
+                                cfb.apply_in_place(&mut filled[before..]);
+                            }
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct FrpCryptoWriter<W> {
+    inner: W,
+    cfb: Aes128Cfb,
+    pending: BytesMut,
+}
+
+impl<W> FrpCryptoWriter<W> {
+    fn new(inner: W, key: [u8; 16]) -> Result<Self> {
+        let mut iv = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut iv)
+            .map_err(|_| anyhow::anyhow!("failed to generate random IV for frp crypto writer"))?;
+        let mut pending = BytesMut::with_capacity(256);
+        // Prepend the 16-byte IV so it is sent ahead of the first encrypted byte,
+        // matching fatedier/golib/crypto.NewWriter.
+        pending.extend_from_slice(&iv);
+        Ok(Self {
+            inner,
+            cfb: Aes128Cfb::new(&key, &iv, false),
+            pending,
+        })
+    }
+
+    fn poll_flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        while !self.pending.is_empty() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.pending) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero on frp crypto writer",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.pending.advance(n);
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for FrpCryptoWriter<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        // Drain any pending encrypted bytes (including the initial 16-byte IV) first
+        // so we never advance the CFB state twice on Poll::Pending.
+        if !this.pending.is_empty() {
+            match this.poll_flush_pending(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+
+        let chunk_len = std::cmp::min(buf.len(), 16384);
+        let start = this.pending.len();
+        this.pending.extend_from_slice(&buf[..chunk_len]);
+        this.cfb.apply_in_place(&mut this.pending[start..]);
+
+        // Opportunistically flush without blocking the accepted bytes
+        match this.poll_flush_pending(cx) {
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending | Poll::Ready(Ok(())) => {}
+        }
+
+        Poll::Ready(Ok(chunk_len))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match this.poll_flush_pending(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match this.poll_flush_pending(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
 }
 
 // ─── HashiCorp Yamux Multiplexer Implementation ──────────────────────────────
@@ -580,6 +834,17 @@ impl YamuxSession {
     }
 
     pub fn open_stream(&self) -> io::Result<YamuxStream> {
+        self.open_stream_inner(true)
+    }
+
+    /// Pre-allocate a Yamux stream without immediately emitting a SYN frame.
+    /// The SYN flag will be piggybacked on the first DATA frame written, preventing
+    /// `frps` from timing out idle pre-pooled streams before `ReqWorkConn` arrives.
+    pub fn open_stream_lazy(&self) -> io::Result<YamuxStream> {
+        self.open_stream_inner(false)
+    }
+
+    fn open_stream_inner(&self, send_syn_now: bool) -> io::Result<YamuxStream> {
         if !self.is_alive() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -600,16 +865,18 @@ impl YamuxSession {
             .send(YamuxControl::AddStream(stream_id, data_tx, shared.clone()))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "yamux session closed"))?;
 
-        // Send SYN frame to open the stream immediately
-        self.frame_tx
-            .send(YamuxFrame {
-                msg_type: YAMUX_TYPE_WINDOW_UPDATE,
-                flags: YAMUX_FLAG_SYN,
-                stream_id,
-                length: 0,
-                data: Bytes::new(),
-            })
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "yamux session closed"))?;
+        if send_syn_now {
+            // Send SYN frame to open the stream immediately
+            self.frame_tx
+                .send(YamuxFrame {
+                    msg_type: YAMUX_TYPE_WINDOW_UPDATE,
+                    flags: YAMUX_FLAG_SYN,
+                    stream_id,
+                    length: 0,
+                    data: Bytes::new(),
+                })
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "yamux session closed"))?;
+        }
 
         Ok(YamuxStream {
             stream_id,
@@ -619,7 +886,7 @@ impl YamuxSession {
             shared,
             pending_read: None,
             write_Closed: false,
-            syn_sent: true,
+            syn_sent: send_syn_now,
         })
     }
 }
@@ -691,7 +958,7 @@ impl AsyncRead for YamuxStream {
 
 impl AsyncWrite for YamuxStream {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
@@ -708,6 +975,13 @@ impl AsyncWrite for YamuxStream {
         let chunk_len = std::cmp::min(buf.len(), 32768);
         let data = Bytes::copy_from_slice(&buf[..chunk_len]);
 
+        let flags = if !self.syn_sent {
+            self.syn_sent = true;
+            YAMUX_FLAG_SYN
+        } else {
+            0
+        };
+
         // Decrement send window saturatingly (optimistic non-blocking send into channel)
         let _ = self.shared.send_window.fetch_update(
             Ordering::AcqRel,
@@ -718,7 +992,7 @@ impl AsyncWrite for YamuxStream {
         self.frame_tx
             .send(YamuxFrame {
                 msg_type: YAMUX_TYPE_DATA,
-                flags: 0,
+                flags,
                 stream_id: self.stream_id,
                 length: chunk_len as u32,
                 data,
@@ -767,6 +1041,20 @@ pub enum FrpWorkStream {
 }
 
 impl Unpin for FrpWorkStream {}
+
+impl FrpWorkStream {
+    #[inline]
+    pub fn is_alive(&self) -> bool {
+        match self {
+            FrpWorkStream::Yamux(s) => {
+                !s.write_Closed
+                    && !s.shared.reset.load(Ordering::Acquire)
+                    && !s.shared.peer_closed.load(Ordering::Acquire)
+            }
+            FrpWorkStream::Tcp(_) | FrpWorkStream::Tls(_) => true,
+        }
+    }
+}
 
 impl AsyncRead for FrpWorkStream {
     #[inline]
@@ -878,10 +1166,12 @@ impl FrpcConnectionPool {
 
     /// Acquire a work connection from the pre-connected pool, or establish a fresh one if empty.
     pub async fn acquire(&self) -> Result<FrpWorkStream> {
-        if let Ok(stream) = self.pool_rx.try_recv() {
-            self.counters.pool_hits.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!("frpc work connection acquired from connection pool (hit)");
-            return Ok(stream);
+        while let Ok(stream) = self.pool_rx.try_recv() {
+            if stream.is_alive() {
+                self.counters.pool_hits.fetch_add(1, Ordering::Relaxed);
+                tracing::trace!("frpc work connection acquired from connection pool (hit)");
+                return Ok(stream);
+            }
         }
         self.counters.pool_misses.fetch_add(1, Ordering::Relaxed);
         tracing::trace!("frpc connection pool empty (miss), connecting on-demand");
@@ -912,7 +1202,7 @@ async fn refill_frpc_pool_task(
         while join_set.len() < target && pending_stream.is_none() {
             let conn = connector.clone();
             join_set.spawn(async move {
-                let res = conn.connect().await;
+                let res = conn.connect_pooled().await;
                 if res.is_err() {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
@@ -1019,6 +1309,16 @@ impl FrpcConnector {
             }
         }
     }
+
+    async fn connect_pooled(&self) -> Result<FrpWorkStream> {
+        match self {
+            FrpcConnector::Yamux(session) => {
+                let stream = session.open_stream_lazy()?;
+                Ok(FrpWorkStream::Yamux(stream))
+            }
+            FrpcConnector::Direct { .. } => self.connect().await,
+        }
+    }
 }
 
 async fn connect_frps_transport(
@@ -1051,11 +1351,16 @@ async fn connect_frps_transport(
 }
 
 /// Start all configured frpc client sessions for inbounds that have a `forward` block.
+///
+/// Control sessions run on `ctrl_handle`, while each forwarded work connection
+/// (`handle_work_connection` + inbound protocol dispatch & relay) is scheduled
+/// round-robin onto `worker_handles` (`proxylb-worker-*` threads).
 pub fn start_frpc_clients(
     config: &Config,
     pool: BackendPool,
     cancel: CancellationToken,
-    handle: &tokio::runtime::Handle,
+    ctrl_handle: &tokio::runtime::Handle,
+    worker_handles: Arc<Vec<tokio::runtime::Handle>>,
 ) {
     let servers = config.frpc.servers();
     if servers.is_empty() {
@@ -1092,21 +1397,25 @@ pub fn start_frpc_clients(
             };
             let mut inbound_fwds = Vec::new();
             for fwd in fwd_cfg.items() {
-                let proxy_name = fwd.name.clone().unwrap_or_else(|| {
-                    if let Some(user) = servers
-                        .iter()
-                        .find(|s| s.name == fwd.server)
-                        .and_then(|s| s.user.as_deref())
-                    {
-                        if !user.is_empty() {
-                            return format!(
-                                "{}.proxylb-{}-{}-{}",
-                                user, proto_short, idx, fwd.remote_port
-                            );
-                        }
+                let base_name = fwd
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("proxylb-{}-{}-{}", proto_short, idx, fwd.remote_port));
+                let proxy_name = if let Some(user) = servers
+                    .iter()
+                    .find(|s| s.name == fwd.server)
+                    .and_then(|s| s.user.as_deref())
+                    .filter(|u| !u.is_empty())
+                {
+                    let prefix = format!("{}.", user);
+                    if base_name.starts_with(&prefix) {
+                        base_name
+                    } else {
+                        format!("{}{}", prefix, base_name)
                     }
-                    format!("proxylb-{}-{}-{}", proto_short, idx, fwd.remote_port)
-                });
+                } else {
+                    base_name
+                };
                 inbound_fwds.push(InboundForwardView {
                     server: fwd.server.clone(),
                     remote_port: fwd.remote_port,
@@ -1162,6 +1471,7 @@ pub fn start_frpc_clients(
             status_guard.push(FrpcServerStatusView {
                 name: srv.name.clone(),
                 endpoint: srv.endpoint.clone(),
+                user: srv.user.clone().filter(|u| !u.is_empty()),
                 connected: false,
                 tcp_mux: srv.tcp_mux,
                 tls: srv.tls,
@@ -1190,8 +1500,18 @@ pub fn start_frpc_clients(
         let pool_clone = pool.clone();
         let cancel_clone = cancel.clone();
         let bind_iface = config.bind_interface.clone();
-        handle.spawn(async move {
-            run_frpc_server_loop(srv, proxies, pool_clone, bind_iface, counters, cancel_clone).await;
+        let workers_clone = worker_handles.clone();
+        ctrl_handle.spawn(async move {
+            run_frpc_server_loop(
+                srv,
+                proxies,
+                pool_clone,
+                bind_iface,
+                counters,
+                workers_clone,
+                cancel_clone,
+            )
+            .await;
         });
     }
 }
@@ -1212,9 +1532,11 @@ async fn run_frpc_server_loop(
     pool: BackendPool,
     bind_interface: Option<String>,
     counters: Arc<FrpcRuntimeCounters>,
+    worker_handles: Arc<Vec<tokio::runtime::Handle>>,
     cancel: CancellationToken,
 ) {
     let mut backoff = Duration::from_secs(1);
+    let next_worker = Arc::new(AtomicUsize::new(0));
     loop {
         if cancel.is_cancelled() {
             break;
@@ -1233,6 +1555,8 @@ async fn run_frpc_server_loop(
             &pool,
             bind_interface.as_deref(),
             &counters,
+            &worker_handles,
+            &next_worker,
             &cancel,
         )
         .await
@@ -1275,6 +1599,8 @@ async fn run_frpc_session(
     pool: &BackendPool,
     bind_interface: Option<&str>,
     counters: &Arc<FrpcRuntimeCounters>,
+    worker_handles: &Arc<Vec<tokio::runtime::Handle>>,
+    next_worker: &AtomicUsize,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let connector = Arc::new(FrpcConnector::open(server_cfg, bind_interface).await?);
@@ -1354,6 +1680,15 @@ async fn run_frpc_session(
     }
     let proxy_map = Arc::new(proxy_map);
 
+    // Split control stream and wrap with frp AES-128-CFB control stream encryption.
+    // In official fatedier/frp (server/service.go:610 & client/service.go:350), Login & LoginResp
+    // are sent unencrypted on the transport, and immediately after LoginResp both frpc and frps
+    // ALWAYS wrap the control connection in `netpkg.NewCryptoReadWriter` (regardless of TLS).
+    let (raw_rd, raw_wr) = tokio::io::split(ctrl_stream);
+    let crypto_key = derive_frp_crypto_key(server_cfg.key.as_deref());
+    let mut ctrl_rd = FrpCryptoReader::new(raw_rd, crypto_key);
+    let mut ctrl_wr_inner = FrpCryptoWriter::new(raw_wr, crypto_key)?;
+
     // 3. Register each forwarded inbound via NewProxy
     for p in proxies {
         let new_proxy = NewProxyMsg {
@@ -1366,11 +1701,10 @@ async fn run_frpc_session(
             metas: HashMap::new(),
             remote_port: p.remote_port as i32,
         };
-        write_frp_msg(&mut ctrl_stream, MSG_TYPE_NEW_PROXY, &new_proxy).await?;
+        write_frp_msg(&mut ctrl_wr_inner, MSG_TYPE_NEW_PROXY, &new_proxy).await?;
     }
 
-    let (mut ctrl_rd, ctrl_wr) = tokio::io::split(ctrl_stream);
-    let ctrl_wr = Arc::new(Mutex::new(ctrl_wr));
+    let ctrl_wr = Arc::new(Mutex::new(ctrl_wr_inner));
 
     let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(30));
     heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1454,7 +1788,7 @@ async fn run_frpc_session(
                         let pool_clone = pool.clone();
                         let counters_clone = counters.clone();
 
-                        tokio::spawn(async move {
+                        let work_fut = async move {
                             if let Err(e) = handle_work_connection(
                                 conn_pool_clone,
                                 run_id_clone,
@@ -1468,7 +1802,15 @@ async fn run_frpc_session(
                             {
                                 tracing::debug!(error = %e, "frpc work connection finished with error");
                             }
-                        });
+                        };
+
+                        if !worker_handles.is_empty() {
+                            let idx = next_worker.fetch_add(1, Ordering::Relaxed)
+                                % worker_handles.len();
+                            worker_handles[idx].spawn(work_fut);
+                        } else {
+                            tokio::spawn(work_fut);
+                        }
                     }
                     MSG_TYPE_PONG => {
                         let pong: PongMsg = serde_json::from_slice(&payload).unwrap_or_default();
@@ -1672,9 +2014,9 @@ mod tests {
                 compute_auth_key(Some("my-secret-token"), login.timestamp)
             );
 
-            // Send LoginResp
+            // Send LoginResp (plaintext)
             let login_resp = LoginRespMsg {
-                version: "0.61.0".to_string(),
+                version: "0.67.0".to_string(),
                 run_id: "run-12345".to_string(),
                 server_udp_port: 0,
                 error: String::new(),
@@ -1683,25 +2025,32 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Read NewProxy
-            let (mtype, payload) = read_frp_raw_msg(&mut ctrl_stream).await.unwrap();
+            // After LoginResp on non-TLS connections, frps wraps the control stream
+            // in AES-128-CFB (fatedier/golib/crypto).
+            let crypto_key = derive_frp_crypto_key(Some("my-secret-token"));
+            let (raw_rd, raw_wr) = tokio::io::split(ctrl_stream);
+            let mut ctrl_rd = FrpCryptoReader::new(raw_rd, crypto_key);
+            let mut ctrl_wr = FrpCryptoWriter::new(raw_wr, crypto_key).unwrap();
+
+            // Read NewProxy (encrypted)
+            let (mtype, payload) = read_frp_raw_msg(&mut ctrl_rd).await.unwrap();
             assert_eq!(mtype, MSG_TYPE_NEW_PROXY);
             let new_proxy: NewProxyMsg = serde_json::from_slice(&payload).unwrap();
             assert_eq!(new_proxy.remote_port, 11081);
             assert_eq!(new_proxy.proxy_type, "tcp");
 
-            // Send NewProxyResp
+            // Send NewProxyResp (encrypted)
             let proxy_resp = NewProxyRespMsg {
                 proxy_name: new_proxy.proxy_name.clone(),
                 remote_addr: "0.0.0.0:11081".to_string(),
                 error: String::new(),
             };
-            write_frp_msg(&mut ctrl_stream, MSG_TYPE_NEW_PROXY_RESP, &proxy_resp)
+            write_frp_msg(&mut ctrl_wr, MSG_TYPE_NEW_PROXY_RESP, &proxy_resp)
                 .await
                 .unwrap();
 
-            // Request a work connection via ReqWorkConn
-            write_frp_msg(&mut ctrl_stream, MSG_TYPE_REQ_WORK_CONN, &ReqWorkConnMsg {})
+            // Request a work connection via ReqWorkConn (encrypted)
+            write_frp_msg(&mut ctrl_wr, MSG_TYPE_REQ_WORK_CONN, &ReqWorkConnMsg {})
                 .await
                 .unwrap();
 
@@ -1815,6 +2164,8 @@ mod tests {
         let cancel_clone = cancel.clone();
         let pool_clone = pool.clone();
         let counters = Arc::new(FrpcRuntimeCounters::default());
+        let worker_handles = Arc::new(Vec::new());
+        let next_worker = Arc::new(AtomicUsize::new(0));
         let session_task = tokio::spawn(async move {
             let _ = run_frpc_session(
                 &server_cfg,
@@ -1822,6 +2173,8 @@ mod tests {
                 &pool_clone,
                 None,
                 &counters,
+                &worker_handles,
+                &next_worker,
                 &cancel_clone,
             )
             .await;
@@ -1835,5 +2188,56 @@ mod tests {
 
         cancel.cancel();
         let _ = session_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_frp_aes_cfb_crypto_roundtrip() {
+        let key = derive_frp_crypto_key(Some("test-token-123"));
+        let (c_conn, s_conn) = tokio::io::duplex(4096);
+        let (c_rd, c_wr) = tokio::io::split(c_conn);
+        let (s_rd, s_wr) = tokio::io::split(s_conn);
+
+        let mut writer = FrpCryptoWriter::new(c_wr, key).unwrap();
+        let mut reader = FrpCryptoReader::new(s_rd, key);
+
+        // Send multiple messages of varying lengths crossing 16-byte AES block boundaries
+        let msg1 = ReqWorkConnMsg {};
+        let msg2 = NewProxyMsg {
+            proxy_name: "proxylb-socks5-0-11081".to_string(),
+            proxy_type: "tcp".to_string(),
+            remote_port: 11081,
+            ..Default::default()
+        };
+        write_frp_msg(&mut writer, MSG_TYPE_REQ_WORK_CONN, &msg1)
+            .await
+            .unwrap();
+        write_frp_msg(&mut writer, MSG_TYPE_NEW_PROXY, &msg2)
+            .await
+            .unwrap();
+
+        let (t1, p1) = read_frp_raw_msg(&mut reader).await.unwrap();
+        assert_eq!(t1, MSG_TYPE_REQ_WORK_CONN);
+        assert_eq!(p1, b"{}");
+
+        let (t2, p2) = read_frp_raw_msg(&mut reader).await.unwrap();
+        assert_eq!(t2, MSG_TYPE_NEW_PROXY);
+        let decoded: NewProxyMsg = serde_json::from_slice(&p2).unwrap();
+        assert_eq!(decoded.proxy_name, "proxylb-socks5-0-11081");
+        assert_eq!(decoded.remote_port, 11081);
+
+        // Also verify reverse direction with tiny 1-byte reads
+        let mut s_writer = FrpCryptoWriter::new(s_wr, key).unwrap();
+        let mut c_reader = FrpCryptoReader::new(c_rd, key);
+        let sample = b"0123456789abcdef-cross-block-payload-!@#";
+        s_writer.write_all(sample).await.unwrap();
+        s_writer.flush().await.unwrap();
+
+        let mut out = Vec::with_capacity(sample.len());
+        let mut one = [0u8; 1];
+        for _ in 0..sample.len() {
+            c_reader.read_exact(&mut one).await.unwrap();
+            out.push(one[0]);
+        }
+        assert_eq!(out.as_slice(), sample);
     }
 }

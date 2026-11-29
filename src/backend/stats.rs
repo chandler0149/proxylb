@@ -88,6 +88,8 @@ pub struct FrpcRuntimeCounters {
 pub struct FrpcServerStatusView {
     pub name: String,
     pub endpoint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     pub connected: bool,
     pub tcp_mux: bool,
     pub tls: bool,
