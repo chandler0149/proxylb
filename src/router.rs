@@ -308,9 +308,7 @@ pub async fn route_and_connect_udp(
                                 crate::udp::UdpBackendSession::Socks5 {
                                     socket,
                                     backend_relay_addr,
-                                    _tcp: tokio::sync::Mutex::new(
-                                        crate::outbound::BackendStream::boxed(Box::pin(tcp_stream)),
-                                    ),
+                                    _tcp: parking_lot::Mutex::new(tcp_stream),
                                 },
                                 traffic,
                             ));

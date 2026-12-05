@@ -13,12 +13,12 @@ pub mod yamux;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use rustc_hash::FxHashMap;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
@@ -26,6 +26,7 @@ use crate::backend::{
     InboundForwardView,
 };
 use crate::config::{Config, FrpcServerConfig, InboundItemConfig};
+use crate::hook::HookEvent;
 use crate::inbound::PrebuiltInboundHandler;
 
 use crypto::{FrpCryptoReader, FrpCryptoWriter, derive_frp_crypto_key};
@@ -58,6 +59,7 @@ pub fn start_frpc_clients(
     cancel: CancellationToken,
     ctrl_handle: &tokio::runtime::Handle,
     worker_handles: Arc<Vec<tokio::runtime::Handle>>,
+    hook_tx: Option<mpsc::UnboundedSender<HookEvent>>,
 ) {
     let servers = config.frpc.servers();
     if servers.is_empty() {
@@ -184,6 +186,7 @@ pub fn start_frpc_clients(
         let cancel_clone = cancel.clone();
         let bind_iface = config.bind_interface.clone();
         let workers_clone = worker_handles.clone();
+        let hook_tx_clone = hook_tx.clone();
         ctrl_handle.spawn(async move {
             run_frpc_server_loop(
                 srv,
@@ -192,6 +195,7 @@ pub fn start_frpc_clients(
                 bind_iface,
                 counters,
                 workers_clone,
+                hook_tx_clone,
                 cancel_clone,
             )
             .await;
@@ -216,10 +220,15 @@ async fn run_frpc_server_loop(
     bind_interface: Option<String>,
     counters: Arc<FrpcRuntimeCounters>,
     worker_handles: Arc<Vec<tokio::runtime::Handle>>,
+    hook_tx: Option<mpsc::UnboundedSender<HookEvent>>,
     cancel: CancellationToken,
 ) {
     let mut backoff = Duration::from_secs(1);
     let next_worker = Arc::new(AtomicUsize::new(0));
+    // Suppress duplicate disconnect notifications across consecutive failed reconnect attempts
+    // until a fresh login succeeds.
+    let mut disconnect_notified = false;
+
     loop {
         if cancel.is_cancelled() {
             break;
@@ -232,6 +241,8 @@ async fn run_frpc_server_loop(
             "connecting to frps server"
         );
 
+        let session_logged_in = AtomicBool::new(false);
+
         match run_frpc_session(
             &server_cfg,
             &proxies,
@@ -240,6 +251,8 @@ async fn run_frpc_server_loop(
             &counters,
             &worker_handles,
             &next_worker,
+            hook_tx.as_ref(),
+            &session_logged_in,
             &cancel,
         )
         .await
@@ -251,15 +264,33 @@ async fn run_frpc_server_loop(
                 if cancel.is_cancelled() {
                     break;
                 }
+                let logged_in = session_logged_in.load(Ordering::Acquire);
+                if logged_in {
+                    backoff = Duration::from_secs(1);
+                }
                 let err_str = e.to_string();
                 counters.disconnect_count.fetch_add(1, Ordering::Relaxed);
                 update_frpc_server_status(&pool, &server_cfg.name, |s| {
                     s.connected = false;
-                    s.last_error = Some(err_str);
+                    s.last_error = Some(err_str.clone());
                     for p in &mut s.proxies {
                         p.registered = false;
                     }
                 });
+
+                if (logged_in || !disconnect_notified) && !server_cfg.hooks.is_empty() {
+                    if let Some(ref tx) = hook_tx {
+                        let _ = tx.send(HookEvent::FrpcDisconnected {
+                            server: server_cfg.name.clone(),
+                            endpoint: server_cfg.endpoint.clone(),
+                            error: err_str,
+                            hooks: server_cfg.hooks.clone(),
+                            timestamp: chrono::Utc::now().timestamp(),
+                        });
+                    }
+                    disconnect_notified = true;
+                }
+
                 tracing::warn!(
                     server = %server_cfg.name,
                     endpoint = %server_cfg.endpoint,
@@ -277,6 +308,7 @@ async fn run_frpc_server_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_frpc_session(
     server_cfg: &FrpcServerConfig,
     proxies: &[ForwardedProxyEntry],
@@ -285,6 +317,8 @@ async fn run_frpc_session(
     counters: &Arc<FrpcRuntimeCounters>,
     worker_handles: &Arc<Vec<tokio::runtime::Handle>>,
     next_worker: &AtomicUsize,
+    hook_tx: Option<&mpsc::UnboundedSender<HookEvent>>,
+    session_logged_in: &AtomicBool,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let connector = Arc::new(FrpcConnector::open(server_cfg, bind_interface).await?);
@@ -334,6 +368,7 @@ async fn run_frpc_session(
     }
 
     let run_id = login_resp.run_id.clone();
+    session_logged_in.store(true, Ordering::Release);
     update_frpc_server_status(pool, &server_cfg.name, |s| {
         s.connected = true;
         s.last_login_at = Some(chrono::Utc::now());
@@ -345,6 +380,18 @@ async fn run_frpc_session(
         };
         s.last_error = None;
     });
+
+    if !server_cfg.hooks.is_empty() {
+        if let Some(tx) = hook_tx {
+            let _ = tx.send(HookEvent::FrpcLoggedIn {
+                server: server_cfg.name.clone(),
+                endpoint: server_cfg.endpoint.clone(),
+                run_id: run_id.clone(),
+                hooks: server_cfg.hooks.clone(),
+                timestamp: chrono::Utc::now().timestamp(),
+            });
+        }
+    }
 
     tracing::info!(
         server = %server_cfg.name,
@@ -812,6 +859,7 @@ mod tests {
             tls_custom_first_byte: false,
             user: None,
             pool_count: Some(1),
+            hooks: vec!["test_hook".to_string()],
         };
         let inbound_cfg = InboundItemConfig::Socks5 {
             listen: "127.0.0.1:1081".to_string(),
@@ -831,6 +879,7 @@ mod tests {
             handler,
         }];
 
+        let (hook_tx, mut hook_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
         let pool_clone = pool.clone();
@@ -838,6 +887,7 @@ mod tests {
         let worker_handles = Arc::new(Vec::new());
         let next_worker = Arc::new(AtomicUsize::new(0));
         let session_task = tokio::spawn(async move {
+            let logged_in = AtomicBool::new(false);
             let _ = run_frpc_session(
                 &server_cfg,
                 &proxies,
@@ -846,6 +896,8 @@ mod tests {
                 &counters,
                 &worker_handles,
                 &next_worker,
+                Some(&hook_tx),
+                &logged_in,
                 &cancel_clone,
             )
             .await;
@@ -857,8 +909,111 @@ mod tests {
             .unwrap();
         assert_eq!(&echoed, b"ping through frp");
 
+        // Verify FrpcLoggedIn hook event was emitted
+        let hook_ev = tokio::time::timeout(Duration::from_secs(2), hook_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match hook_ev {
+            HookEvent::FrpcLoggedIn {
+                server,
+                run_id,
+                hooks,
+                ..
+            } => {
+                assert_eq!(server, "test-frps");
+                assert_eq!(run_id, "run-12345");
+                assert_eq!(hooks, vec!["test_hook".to_string()]);
+            }
+            other => panic!("expected FrpcLoggedIn, got {:?}", other),
+        }
+
         cancel.cancel();
         let _ = session_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_frpc_disconnect_hook_emitted_once_across_retries() {
+        let (_tx, rx) = tokio::sync::watch::channel(0u64);
+        let pool = BackendPool::new(
+            &[],
+            &[],
+            None,
+            None,
+            rx,
+            &crate::config::FilterConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            tokio::runtime::Handle::current(),
+            std::collections::HashSet::new(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Bind and immediately drop listener so port refuses connections
+        let closed_addr = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+
+        let server_cfg = FrpcServerConfig {
+            name: "offline-frps".to_string(),
+            endpoint: closed_addr.to_string(),
+            key: None,
+            tcp_mux: true,
+            tls: false,
+            tls_custom_first_byte: false,
+            user: None,
+            pool_count: Some(1),
+            hooks: vec!["alert_hook".to_string()],
+        };
+
+        let (hook_tx, mut hook_rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let counters = Arc::new(FrpcRuntimeCounters::default());
+        let workers = Arc::new(Vec::new());
+
+        let loop_task = tokio::spawn(async move {
+            run_frpc_server_loop(
+                server_cfg,
+                Vec::new(),
+                pool,
+                None,
+                counters,
+                workers,
+                Some(hook_tx),
+                cancel_clone,
+            )
+            .await;
+        });
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), hook_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            HookEvent::FrpcDisconnected {
+                server,
+                hooks,
+                error,
+                ..
+            } => {
+                assert_eq!(server, "offline-frps");
+                assert_eq!(hooks, vec!["alert_hook".to_string()]);
+                assert!(!error.is_empty());
+            }
+            other => panic!("expected FrpcDisconnected, got {:?}", other),
+        }
+
+        // Wait past the 1s first retry backoff and confirm no duplicate disconnect spam is sent
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(hook_rx.try_recv().is_err());
+
+        cancel.cancel();
+        let _ = loop_task.await;
     }
 
     #[tokio::test]

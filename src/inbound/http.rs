@@ -6,65 +6,11 @@
 
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_util::sync::CancellationToken;
 
-use super::BoundListener;
 use crate::backend::BackendPool;
 use crate::outbound::TargetAddr;
 use crate::relay::AsRawStreamRef;
 use crate::tls::MaybeTlsStream;
-
-/// Run the HTTP inbound listener (TCP or UDS, selected by address prefix).
-pub async fn run_http_inbound(
-    listen_addr: String,
-    pool: BackendPool,
-    stats: Arc<crate::backend::InboundStats>,
-    local_filter_manager: Option<Arc<crate::filter::FilterManager>>,
-    tls_cfg: Option<crate::config::TlsServerConfig>,
-    username: Option<String>,
-    password: Option<String>,
-    route_idx: Option<usize>,
-    cancel: CancellationToken,
-    prebound_uds: Option<std::os::unix::net::UnixListener>,
-) -> anyhow::Result<()> {
-    let tls_acceptor = tls_cfg
-        .as_ref()
-        .map(|c| crate::tls::create_tls_acceptor(c))
-        .transpose()?
-        .map(Arc::new);
-    let username = username.map(Arc::new);
-    let password = password.map(Arc::new);
-
-    let listener = BoundListener::bind(&listen_addr, prebound_uds).await?;
-    tracing::info!(listen = %listen_addr, "HTTP inbound listener started");
-
-    crate::inbound::run_accept_loop(listener, cancel, "HTTP", move |stream, client_id| {
-        let pool = pool.clone();
-        let stats = Arc::clone(&stats);
-        let tls_acceptor = tls_acceptor.clone();
-        let username = username.clone();
-        let password = password.clone();
-        let local_filter_manager = local_filter_manager.clone();
-        async move {
-            if let Err(e) = handle_http_connection(
-                stream,
-                client_id.clone(),
-                pool,
-                stats,
-                local_filter_manager.clone(),
-                tls_acceptor.as_deref().cloned(),
-                username,
-                password,
-                route_idx,
-            )
-            .await
-            {
-                tracing::debug!(client = %client_id, error = %e, "HTTP connection failed");
-            }
-        }
-    })
-    .await
-}
 
 /// Handle a single HTTP stream directly using pre-built TLS acceptor and Arc credentials.
 pub async fn serve_http_stream_prebuilt<S>(

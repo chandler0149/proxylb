@@ -117,6 +117,7 @@ frpc:
     pool_count: 5
     tcp_mux: true
     tls: false
+    hooks: ["tg_bot"]           # 可选：在 FRPC 登录成功或断开连接时触发钩子
   - name: "frps-us"
     endpoint: "frps-us.example.com:7000"
     user: "raptorlb-us"
@@ -225,6 +226,11 @@ hooks:
 # 或者绑定到整个组:
 # groups:
 #   - name: "region-us"
+#     hooks: ["tg_bot"]
+#
+# 或者绑定到 FRPC 远程服务器（登录成功 / 断开连接通知）:
+# frpc:
+#   - name: "frps-hk"
 #     hooks: ["tg_bot"]
 ```
 

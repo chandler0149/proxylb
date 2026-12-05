@@ -12,95 +12,11 @@ use shadowsocks::context::{Context, SharedContext};
 use shadowsocks::crypto::CipherKind;
 use shadowsocks::relay::socks5::Address;
 use shadowsocks::relay::tcprelay::proxy_stream::server::ProxyServerStream;
-use tokio_util::sync::CancellationToken;
 
-use super::BoundListener;
 use crate::backend::BackendPool;
 use crate::outbound::TargetAddr;
 use crate::relay::AsRawStreamRef;
 use crate::tls::MaybeTlsStream;
-
-/// Run the Shadowsocks inbound listener (TCP or UDS, selected by address prefix).
-pub async fn run_shadowsocks_inbound(
-    listen_addr: String,
-    password: String,
-    method_str: String,
-    pool: BackendPool,
-    stats: Arc<crate::backend::InboundStats>,
-    local_filter_manager: Option<Arc<crate::filter::FilterManager>>,
-    tls_cfg: Option<crate::config::TlsServerConfig>,
-    route_idx: Option<usize>,
-    cancel: CancellationToken,
-    prebound_uds: Option<std::os::unix::net::UnixListener>,
-    udp_enabled: bool,
-) -> anyhow::Result<()> {
-    let method: CipherKind = method_str
-        .parse()
-        .map_err(|_| anyhow::anyhow!("unsupported cipher: {}", method_str))?;
-
-    let dummy_addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
-    let ss_config = SsServerConfig::new(dummy_addr, &password, method)
-        .map_err(|e| anyhow::anyhow!("shadowsocks config error: {}", e))?;
-    let key: Arc<[u8]> = ss_config.key().into();
-
-    let context: SharedContext = Context::new_shared(shadowsocks::config::ServerType::Server);
-
-    let tls_acceptor = tls_cfg
-        .as_ref()
-        .map(|c| crate::tls::create_tls_acceptor(c))
-        .transpose()?
-        .map(Arc::new);
-
-    let listener = BoundListener::bind(&listen_addr, prebound_uds).await?;
-    tracing::info!(listen = %listen_addr, method = %method_str, "Shadowsocks inbound listener started");
-
-    if udp_enabled {
-        let listen_addr_clone = listen_addr.clone();
-        let password_clone = password.clone();
-        let pool_clone = pool.clone();
-        tokio::spawn(async move {
-            if let Err(e) = run_shadowsocks_udp(
-                listen_addr_clone,
-                password_clone,
-                method,
-                pool_clone,
-                route_idx,
-            )
-            .await
-            {
-                tracing::error!("Shadowsocks UDP error: {}", e);
-            }
-        });
-    }
-
-    crate::inbound::run_accept_loop(listener, cancel, "Shadowsocks", move |stream, client_id| {
-        let pool = pool.clone();
-        let context = context.clone();
-        let key = Arc::clone(&key);
-        let stats = Arc::clone(&stats);
-        let tls_acceptor = tls_acceptor.clone();
-        let local_filter_manager = local_filter_manager.clone();
-        async move {
-            if let Err(e) = handle_ss_connection(
-                stream,
-                client_id.clone(),
-                context,
-                method,
-                &key,
-                pool,
-                stats,
-                local_filter_manager.clone(),
-                tls_acceptor.as_deref().cloned(),
-                route_idx,
-            )
-            .await
-            {
-                tracing::debug!(client = %client_id, error = %e, "Shadowsocks connection failed");
-            }
-        }
-    })
-    .await
-}
 
 pub(super) async fn run_shadowsocks_udp(
     listen_addr: String,

@@ -20,6 +20,8 @@ impl HookPlugin for ScriptPlugin {
         Box::pin(async move {
             let arg = event.description();
             let ts = event.timestamp().to_string();
+            let event_type = event.event_type();
+            let target_name = event.target_name().to_string();
             info!(
                 "Executing script hook: {} with arg: '{}', timestamp: {}",
                 self.script_path, arg, ts
@@ -27,7 +29,16 @@ impl HookPlugin for ScriptPlugin {
 
             let path = self.script_path.clone();
             tokio::spawn(async move {
-                match Command::new(&path).arg(&arg).arg(&ts).output().await {
+                match Command::new(&path)
+                    .arg(&arg)
+                    .arg(&ts)
+                    .env("RAPTORLB_EVENT_TYPE", event_type)
+                    .env("RAPTORLB_TARGET_NAME", &target_name)
+                    .env("RAPTORLB_DESCRIPTION", &arg)
+                    .env("RAPTORLB_TIMESTAMP", &ts)
+                    .output()
+                    .await
+                {
                     Ok(out) => {
                         if out.status.success() {
                             let stdout_str = String::from_utf8_lossy(&out.stdout);

@@ -33,7 +33,7 @@ pub async fn ss_connect_fresh(
     let raw = crate::outbound::connect_endpoint(backend, timeout).await?;
     let ss_addr = to_ss_address(target);
     let client_stream = ProxyClientStream::from_stream(ctx, raw, svr_cfg.as_ref(), ss_addr);
-    Ok(BackendStream::boxed(Box::pin(client_stream)))
+    Ok(BackendStream::shadowsocks(client_stream))
 }
 
 /// Wrap an **already-established** raw stream (from the connection pool)
@@ -47,7 +47,7 @@ pub fn ss_connect_pooled(
     let base_latency = raw.base_latency;
     let ss_addr = to_ss_address(target);
     let client_stream = ProxyClientStream::from_stream(ctx, raw, svr_cfg.as_ref(), ss_addr);
-    let mut stream = BackendStream::boxed(Box::pin(client_stream));
+    let mut stream = BackendStream::shadowsocks(client_stream);
     stream.base_latency = base_latency;
     stream
 }

@@ -400,7 +400,8 @@ async fn main_async(
                     .unwrap();
                 let _ = rt_tx.send(rt.handle().clone());
 
-                rt.block_on(async move {
+                let local = tokio::task::LocalSet::new();
+                rt.block_on(local.run_until(async move {
                     let mut handles = Vec::with_capacity(prebuilt_for_worker.len());
 
                     for (inbound_item, handler) in prebuilt_for_worker.iter() {
@@ -411,7 +412,7 @@ async fn main_async(
                         let handler_clone = handler.clone();
                         let label = handler_clone.label();
 
-                        handles.push(tokio::spawn(async move {
+                        handles.push(tokio::task::spawn_local(async move {
                             if let Err(e) = crate::inbound::run_prebuilt_inbound(
                                 handler_clone,
                                 listen_addr,
@@ -442,7 +443,7 @@ async fn main_async(
                     for h in handles {
                         let _ = h.await;
                     }
-                });
+                }));
             })
             .unwrap();
         worker_threads.push(thread);
@@ -467,6 +468,7 @@ async fn main_async(
         frpc_cancel.clone(),
         &ancillary_handle,
         worker_handles.clone(),
+        Some(hook_tx.clone()),
     );
 
     // Keep a snapshot of the initial inbound config to detect unsupported
@@ -566,6 +568,7 @@ async fn perform_hot_reload(
         frpc_cancel.clone(),
         ancillary_handle,
         worker_handles.clone(),
+        hook_tx.clone(),
     );
 
     // Update filter enabled state.

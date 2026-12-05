@@ -15,8 +15,12 @@ use tokio_rustls::TlsConnector;
 /// How the load balancer connects to a SOCKS5 backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendEndpoint {
-    /// Classic TCP connection to `host:port`.
-    Tcp { host: String, port: u16 },
+    /// Classic TCP connection to `host:port`, with `resolved_addr` pre-parsed when `host` is an IP literal.
+    Tcp {
+        host: String,
+        port: u16,
+        resolved_addr: Option<std::net::SocketAddr>,
+    },
     /// Unix domain socket at the given filesystem path.
     Unix { path: String },
     /// Direct connection outbound.
@@ -27,7 +31,7 @@ impl BackendEndpoint {
     /// Human-readable address string (used in the web dashboard).
     pub fn display(&self) -> String {
         match self {
-            BackendEndpoint::Tcp { host, port } => format!("{}:{}", host, port),
+            BackendEndpoint::Tcp { host, port, .. } => format!("{}:{}", host, port),
             BackendEndpoint::Unix { path } => format!("unix:{}", path),
             BackendEndpoint::Direct => "direct".to_string(),
         }
@@ -50,6 +54,7 @@ pub struct BackendInfo {
     pub bind_interface: Option<String>,
     pub tls_connector: Option<TlsConnector>,
     pub server_name: Option<String>,
+    pub tls_server_name: Option<tokio_rustls::rustls::pki_types::ServerName<'static>>,
     pub enabled: Option<bool>,
     pub force_healthy: bool,
     pub unhealthy_threshold: u32,
@@ -105,7 +110,16 @@ impl BackendInfo {
                         let port: u16 = addr[pos + 1..].parse().map_err(|_| {
                             anyhow::anyhow!("invalid port in backend address: {}", addr)
                         })?;
-                        BackendEndpoint::Tcp { host, port }
+                        let trimmed_host = host.trim_start_matches('[').trim_end_matches(']');
+                        let resolved_addr = trimmed_host
+                            .parse::<std::net::IpAddr>()
+                            .ok()
+                            .map(|ip| std::net::SocketAddr::new(ip, port));
+                        BackendEndpoint::Tcp {
+                            host,
+                            port,
+                            resolved_addr,
+                        }
                     } else {
                         anyhow::bail!(
                             "backend address must be in host:port or unix://path format: {}",
@@ -194,6 +208,20 @@ impl BackendInfo {
         };
 
         let server_name = cfg.tls.as_ref().and_then(|tls| tls.server_name.clone());
+        let tls_server_name = if tls_connector.is_some() {
+            let sni_str = server_name.clone().unwrap_or_else(|| match &endpoint {
+                BackendEndpoint::Tcp { host, .. } => {
+                    host.trim_start_matches('[').trim_end_matches(']').to_string()
+                }
+                _ => "localhost".to_string(),
+            });
+            let parsed = tokio_rustls::rustls::pki_types::ServerName::try_from(sni_str.clone())
+                .map_err(|_| anyhow::anyhow!("Invalid TLS SNI '{}' for backend '{}'", sni_str, name))?
+                .to_owned();
+            Some(parsed)
+        } else {
+            None
+        };
 
         let anytls_manager = if cfg.backend_type == "anytls" {
             let password = cfg.password.as_deref().unwrap_or("").to_string();
@@ -216,6 +244,7 @@ impl BackendInfo {
             bind_interface,
             tls_connector,
             server_name,
+            tls_server_name,
             enabled: cfg.enabled,
             force_healthy: cfg.force_healthy,
             unhealthy_threshold: cfg.unhealthy_threshold,

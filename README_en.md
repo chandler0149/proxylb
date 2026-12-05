@@ -117,6 +117,7 @@ frpc:
     pool_count: 5
     tcp_mux: true
     tls: false
+    hooks: ["tg_bot"]           # Optional: trigger hooks on FRPC login and disconnect
   - name: "frps-us"
     endpoint: "frps-us.example.com:7000"
     user: "raptorlb-us"
@@ -225,6 +226,11 @@ hooks:
 # Or bind them to groups:
 # groups:
 #   - name: "region-us"
+#     hooks: ["tg_bot"]
+#
+# Or bind them to FRPC servers (login / disconnect notifications):
+# frpc:
+#   - name: "frps-hk"
 #     hooks: ["tg_bot"]
 ```
 

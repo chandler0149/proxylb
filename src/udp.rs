@@ -35,7 +35,7 @@ pub enum UdpBackendSession {
         socket: UdpSocket,
         backend_relay_addr: SocketAddr,
         // The TCP stream must be kept alive for the duration of the SOCKS5 UDP association
-        _tcp: tokio::sync::Mutex<crate::outbound::BackendStream>,
+        _tcp: parking_lot::Mutex<crate::outbound::BackendStream>,
     },
 }
 

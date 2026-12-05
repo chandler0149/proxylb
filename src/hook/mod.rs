@@ -12,6 +12,20 @@ pub enum HookEvent {
     BackendRecovered(String, Vec<String>, i64),
     GroupFailed(String, Vec<String>, i64),
     GroupRecovered(String, Vec<String>, i64),
+    FrpcLoggedIn {
+        server: String,
+        endpoint: String,
+        run_id: String,
+        hooks: Vec<String>,
+        timestamp: i64,
+    },
+    FrpcDisconnected {
+        server: String,
+        endpoint: String,
+        error: String,
+        hooks: Vec<String>,
+        timestamp: i64,
+    },
 }
 
 impl HookEvent {
@@ -21,15 +35,54 @@ impl HookEvent {
             HookEvent::BackendRecovered(name, _, _) => format!("Backend {} recovers", name),
             HookEvent::GroupFailed(name, _, _) => format!("Group {} fails", name),
             HookEvent::GroupRecovered(name, _, _) => format!("Group {} recovers", name),
+            HookEvent::FrpcLoggedIn {
+                server,
+                endpoint,
+                run_id,
+                ..
+            } => format!(
+                "FRPC {} ({}) logged in (run_id: {})",
+                server, endpoint, run_id
+            ),
+            HookEvent::FrpcDisconnected {
+                server,
+                endpoint,
+                error,
+                ..
+            } => format!("FRPC {} ({}) disconnected: {}", server, endpoint, error),
+        }
+    }
+
+    pub fn event_type(&self) -> &'static str {
+        match self {
+            HookEvent::BackendFailed(..) => "backend_failed",
+            HookEvent::BackendRecovered(..) => "backend_recovered",
+            HookEvent::GroupFailed(..) => "group_failed",
+            HookEvent::GroupRecovered(..) => "group_recovered",
+            HookEvent::FrpcLoggedIn { .. } => "frpc_logged_in",
+            HookEvent::FrpcDisconnected { .. } => "frpc_disconnected",
+        }
+    }
+
+    pub fn target_name(&self) -> &str {
+        match self {
+            HookEvent::BackendFailed(name, _, _)
+            | HookEvent::BackendRecovered(name, _, _)
+            | HookEvent::GroupFailed(name, _, _)
+            | HookEvent::GroupRecovered(name, _, _) => name,
+            HookEvent::FrpcLoggedIn { server, .. }
+            | HookEvent::FrpcDisconnected { server, .. } => server,
         }
     }
 
     pub fn timestamp(&self) -> i64 {
         match self {
-            HookEvent::BackendFailed(_, _, ts) => *ts,
-            HookEvent::BackendRecovered(_, _, ts) => *ts,
-            HookEvent::GroupFailed(_, _, ts) => *ts,
-            HookEvent::GroupRecovered(_, _, ts) => *ts,
+            HookEvent::BackendFailed(_, _, ts)
+            | HookEvent::BackendRecovered(_, _, ts)
+            | HookEvent::GroupFailed(_, _, ts)
+            | HookEvent::GroupRecovered(_, _, ts) => *ts,
+            HookEvent::FrpcLoggedIn { timestamp, .. }
+            | HookEvent::FrpcDisconnected { timestamp, .. } => *timestamp,
         }
     }
 }
@@ -84,17 +137,24 @@ impl HookManager {
             tracing::debug!("Received hook event: {:?}", event);
             self.dispatch(&event).await;
 
-            // Re-evaluate group health after any backend change
-            self.check_groups().await;
+            // Re-evaluate group health only after a backend health transition
+            if matches!(
+                event,
+                HookEvent::BackendFailed(..) | HookEvent::BackendRecovered(..)
+            ) {
+                self.check_groups().await;
+            }
         }
     }
 
     async fn dispatch(&self, event: &HookEvent) {
         let hooks_to_run = match event {
-            HookEvent::BackendFailed(_, hooks, _) => hooks,
-            HookEvent::BackendRecovered(_, hooks, _) => hooks,
-            HookEvent::GroupFailed(_, hooks, _) => hooks,
-            HookEvent::GroupRecovered(_, hooks, _) => hooks,
+            HookEvent::BackendFailed(_, hooks, _)
+            | HookEvent::BackendRecovered(_, hooks, _)
+            | HookEvent::GroupFailed(_, hooks, _)
+            | HookEvent::GroupRecovered(_, hooks, _)
+            | HookEvent::FrpcLoggedIn { hooks, .. }
+            | HookEvent::FrpcDisconnected { hooks, .. } => hooks,
         };
         let mut unique_hooks = hooks_to_run.clone();
         unique_hooks.sort();

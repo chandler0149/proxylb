@@ -76,6 +76,9 @@ pub struct FrpcServerConfig {
     /// Number of pre-established work connections to maintain in the pool (default: 5).
     #[serde(default, alias = "pool_size")]
     pub pool_count: Option<usize>,
+    /// Optional hook plugin names triggered on FRPC login and disconnect.
+    #[serde(default)]
+    pub hooks: Vec<String>,
 }
 
 fn default_frpc_tcp_mux() -> bool {
@@ -115,6 +118,8 @@ pub struct FrpcMapItemConfig {
     pub user: Option<String>,
     #[serde(default, alias = "pool_size")]
     pub pool_count: Option<usize>,
+    #[serde(default)]
+    pub hooks: Vec<String>,
 }
 
 impl FrpcGlobalConfig {
@@ -134,6 +139,7 @@ impl FrpcGlobalConfig {
                         tls_custom_first_byte: item.tls_custom_first_byte,
                         user: item.user.clone(),
                         pool_count: item.pool_count,
+                        hooks: item.hooks.clone(),
                     })
                     .collect();
                 list.sort_by(|a, b| a.name.cmp(&b.name));

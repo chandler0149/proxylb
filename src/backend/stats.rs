@@ -12,6 +12,7 @@ use serde::Serialize;
 ///
 /// Stored behind an `Arc` so inbound relay tasks can hold a clone without
 /// acquiring the pool's `RwLock` on every byte count update.
+#[repr(align(64))]
 #[derive(Debug, Default)]
 pub struct TrafficCounters {
     /// Bytes relayed from client → backend (cumulative).
@@ -39,11 +40,12 @@ pub struct InboundForwardView {
     pub name: Option<String>,
 }
 
+#[repr(align(64))]
 pub struct InboundStats {
     pub name: String,
     pub listen: String,
     pub inbound_type: String,
-    pub forwards: parking_lot::Mutex<Vec<InboundForwardView>>,
+    pub forwards: arc_swap::ArcSwap<Vec<InboundForwardView>>,
     pub total_connections: AtomicU64,
     pub active_connections: AtomicI64,
     pub tx_bytes: AtomicU64,

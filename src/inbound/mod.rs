@@ -144,8 +144,8 @@ impl crate::relay::AsRawStreamRef for InboundStream {
 // ─── Generic accept loop ──────────────────────────────────────────────────────
 
 /// Drive `listener` until `cancel` fires, spawning `on_accept(stream, addr)`
-/// for every incoming connection. The closure is called with a cloned context
-/// each iteration (all captured `Arc`s are cheap to clone).
+/// onto the worker's single-threaded `LocalSet` (avoiding cross-thread atomic
+/// task synchronization on per-core worker runtimes).
 pub async fn run_accept_loop<F, Fut>(
     listener: BoundListener,
     cancel: CancellationToken,
@@ -153,8 +153,8 @@ pub async fn run_accept_loop<F, Fut>(
     on_accept: F,
 ) -> anyhow::Result<()>
 where
-    F: Fn(InboundStream, crate::stats::ClientId) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
+    F: Fn(InboundStream, crate::stats::ClientId) -> Fut + 'static,
+    Fut: Future<Output = ()> + 'static,
 {
     loop {
         tokio::select! {
@@ -162,7 +162,7 @@ where
             _ = cancel.cancelled() => break,
             res = listener.accept() => match res {
                 Ok((stream, client_id)) => {
-                    tokio::spawn(on_accept(stream, client_id));
+                    tokio::task::spawn_local(on_accept(stream, client_id));
                 }
                 Err(e) => { tracing::warn!(error = %e, "{protocol} accept error"); }
             }
@@ -629,13 +629,21 @@ pub async fn run_prebuilt_inbound(
 }
 
 /// Helper function to check if a target address points to a private/loopback address.
-#[allow(dead_code)]
+#[inline]
 pub fn is_private_target_sync(target: &crate::outbound::TargetAddr) -> bool {
     match target {
         crate::outbound::TargetAddr::Ip(addr) => is_private_ip(addr.ip()),
         crate::outbound::TargetAddr::Domain(host, _port) => {
-            let host_lower = host.to_lowercase();
-            host_lower == "localhost" || host_lower.ends_with(".local")
+            if host.eq_ignore_ascii_case("localhost") {
+                return true;
+            }
+            if host.len() >= 6 {
+                let suffix = &host[host.len() - 6..];
+                if suffix.eq_ignore_ascii_case(".local") {
+                    return true;
+                }
+            }
+            false
         }
     }
 }

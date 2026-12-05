@@ -46,30 +46,42 @@ impl<T: AsyncRead + AsyncWrite + Send> AsyncReadWrite for T {}
 
 // ─── Transport abstraction ────────────────────────────────────────────────────
 
-/// A connected stream to a SOCKS5 backend, Shadowsocks client, or direct TCP connection.
+/// A connected stream to a SOCKS5 backend, Shadowsocks client, AnyTLS stream, or direct TCP connection.
+///
+/// Uses concrete enum variants for common encrypted/multiplexed transports so `poll_read`
+/// and `poll_write` stay monomorphized without dynamic `dyn AsyncReadWrite` vtable overhead.
 pub enum RawBackendStream {
     Tcp(TcpStream),
     Unix(UnixStream),
-    /// Type-erased stream; used to hold a shadowsocks/custom client connection.
+    Tls(Box<tokio_rustls::client::TlsStream<BackendStream>>),
+    Shadowsocks(
+        Box<::shadowsocks::relay::tcprelay::proxy_stream::client::ProxyClientStream<BackendStream>>,
+    ),
+    AnyTls(anytls::stream::AnytlsStream),
+    /// Fallback type-erased stream (e.g. MTProto `CombinedStream`).
     Boxed(Pin<Box<dyn AsyncReadWrite>>),
 }
 
-// SAFETY: TcpStream and UnixStream are Unpin. The Boxed variant is accessed
-// only through `Pin::as_mut()` in poll_* impls; the inner value is never moved.
+// SAFETY: All concrete variants and Box<...> are Unpin; Boxed is accessed only via Pin::as_mut().
 impl Unpin for RawBackendStream {}
 
 #[cfg(target_os = "linux")]
 impl crate::relay::AsRawStreamRef for RawBackendStream {
+    #[inline]
     fn as_raw_stream_ref(&self) -> Option<crate::relay::RawStreamRef<'_>> {
         match self {
             RawBackendStream::Tcp(s) => Some(crate::relay::RawStreamRef::Tcp(s)),
             RawBackendStream::Unix(s) => Some(crate::relay::RawStreamRef::Unix(s)),
-            RawBackendStream::Boxed(_) => None,
+            RawBackendStream::Tls(_)
+            | RawBackendStream::Shadowsocks(_)
+            | RawBackendStream::AnyTls(_)
+            | RawBackendStream::Boxed(_) => None,
         }
     }
 }
 
 impl AsyncRead for RawBackendStream {
+    #[inline]
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -78,12 +90,16 @@ impl AsyncRead for RawBackendStream {
         match self.get_mut() {
             RawBackendStream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             RawBackendStream::Unix(s) => Pin::new(s).poll_read(cx, buf),
+            RawBackendStream::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
+            RawBackendStream::Shadowsocks(s) => Pin::new(&mut **s).poll_read(cx, buf),
+            RawBackendStream::AnyTls(s) => Pin::new(s).poll_read(cx, buf),
             RawBackendStream::Boxed(s) => s.as_mut().poll_read(cx, buf),
         }
     }
 }
 
 impl AsyncWrite for RawBackendStream {
+    #[inline]
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -92,22 +108,33 @@ impl AsyncWrite for RawBackendStream {
         match self.get_mut() {
             RawBackendStream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             RawBackendStream::Unix(s) => Pin::new(s).poll_write(cx, buf),
+            RawBackendStream::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
+            RawBackendStream::Shadowsocks(s) => Pin::new(&mut **s).poll_write(cx, buf),
+            RawBackendStream::AnyTls(s) => Pin::new(s).poll_write(cx, buf),
             RawBackendStream::Boxed(s) => s.as_mut().poll_write(cx, buf),
         }
     }
 
+    #[inline]
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             RawBackendStream::Tcp(s) => Pin::new(s).poll_flush(cx),
             RawBackendStream::Unix(s) => Pin::new(s).poll_flush(cx),
+            RawBackendStream::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
+            RawBackendStream::Shadowsocks(s) => Pin::new(&mut **s).poll_flush(cx),
+            RawBackendStream::AnyTls(s) => Pin::new(s).poll_flush(cx),
             RawBackendStream::Boxed(s) => s.as_mut().poll_flush(cx),
         }
     }
 
+    #[inline]
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             RawBackendStream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             RawBackendStream::Unix(s) => Pin::new(s).poll_shutdown(cx),
+            RawBackendStream::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
+            RawBackendStream::Shadowsocks(s) => Pin::new(&mut **s).poll_shutdown(cx),
+            RawBackendStream::AnyTls(s) => Pin::new(s).poll_shutdown(cx),
             RawBackendStream::Boxed(s) => s.as_mut().poll_shutdown(cx),
         }
     }
@@ -136,6 +163,20 @@ impl BackendStream {
 
     pub fn unix(s: UnixStream) -> Self {
         Self::new(RawBackendStream::Unix(s))
+    }
+
+    pub fn tls(s: tokio_rustls::client::TlsStream<BackendStream>) -> Self {
+        Self::new(RawBackendStream::Tls(Box::new(s)))
+    }
+
+    pub fn shadowsocks(
+        s: ::shadowsocks::relay::tcprelay::proxy_stream::client::ProxyClientStream<BackendStream>,
+    ) -> Self {
+        Self::new(RawBackendStream::Shadowsocks(Box::new(s)))
+    }
+
+    pub fn anytls(s: anytls::stream::AnytlsStream) -> Self {
+        Self::new(RawBackendStream::AnyTls(s))
     }
 
     pub fn boxed(s: Pin<Box<dyn AsyncReadWrite>>) -> Self {
@@ -282,6 +323,53 @@ fn bind_socket_to_device(
     ))
 }
 
+/// Fast-path TCP connect directly to a pre-resolved `SocketAddr` (skips DNS `lookup_host` and `format!`).
+pub async fn tcp_connect_socket_addr(
+    socket_addr: SocketAddr,
+    bind_interface: Option<&str>,
+    timeout: std::time::Duration,
+    congestion: Option<&str>,
+) -> io::Result<TcpStream> {
+    use std::os::unix::io::AsRawFd;
+
+    if bind_interface.is_none() && congestion.is_none() {
+        return match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(socket_addr))
+            .await
+        {
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "connection timed out",
+            )),
+        };
+    }
+
+    let is_ipv6 = socket_addr.is_ipv6();
+    let socket = match socket_addr {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    let fd = socket.as_raw_fd();
+
+    if let Some(iface) = bind_interface {
+        bind_socket_to_device(fd, iface, is_ipv6)?;
+    }
+
+    if let Some(algo) = congestion {
+        set_tcp_congestion(fd, algo);
+    }
+
+    match tokio::time::timeout(timeout, socket.connect(socket_addr)).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "connection timed out",
+        )),
+    }
+}
+
 /// Establish an outbound TCP connection bound to an optional network interface.
 pub async fn tcp_connect_raw<A: tokio::net::ToSocketAddrs>(
     addr: A,
@@ -289,50 +377,13 @@ pub async fn tcp_connect_raw<A: tokio::net::ToSocketAddrs>(
     timeout: std::time::Duration,
     congestion: Option<&str>,
 ) -> io::Result<TcpStream> {
-    use std::os::unix::io::AsRawFd;
-
     let addrs = tokio::net::lookup_host(addr).await?;
     let mut last_err = None;
 
     for socket_addr in addrs {
-        if bind_interface.is_none() && congestion.is_none() {
-            match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(socket_addr)).await {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(e)) => last_err = Some(e),
-                Err(_) => {
-                    last_err = Some(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "connection timed out",
-                    ))
-                }
-            }
-            continue;
-        }
-
-        let is_ipv6 = socket_addr.is_ipv6();
-        let socket = match socket_addr {
-            SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
-            SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
-        };
-        let fd = socket.as_raw_fd();
-
-        if let Some(iface) = bind_interface {
-            bind_socket_to_device(fd, iface, is_ipv6)?;
-        }
-
-        if let Some(algo) = congestion {
-            set_tcp_congestion(fd, algo);
-        }
-
-        match tokio::time::timeout(timeout, socket.connect(socket_addr)).await {
-            Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(e)) => last_err = Some(e),
-            Err(_) => {
-                last_err = Some(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "connection timed out",
-                ))
-            }
+        match tcp_connect_socket_addr(socket_addr, bind_interface, timeout, congestion).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
         }
     }
 
@@ -351,15 +402,28 @@ pub async fn connect_endpoint(
 ) -> io::Result<BackendStream> {
     let bind_interface = info.bind_interface.as_deref();
     let stream = match &info.endpoint {
-        crate::backend::BackendEndpoint::Tcp { host, port } => {
-            let addr = format!("{}:{}", host, port);
-            let tcp = tcp_connect_raw(
-                &addr,
-                bind_interface,
-                timeout,
-                info.tcp_congestion.as_deref(),
-            )
-            .await?;
+        crate::backend::BackendEndpoint::Tcp {
+            host,
+            port,
+            resolved_addr,
+        } => {
+            let tcp = if let Some(sa) = resolved_addr {
+                tcp_connect_socket_addr(
+                    *sa,
+                    bind_interface,
+                    timeout,
+                    info.tcp_congestion.as_deref(),
+                )
+                .await?
+            } else {
+                tcp_connect_raw(
+                    (host.as_str(), *port),
+                    bind_interface,
+                    timeout,
+                    info.tcp_congestion.as_deref(),
+                )
+                .await?
+            };
             tcp.set_nodelay(true)?;
             BackendStream::tcp(tcp)
         }
@@ -383,27 +447,13 @@ pub async fn connect_endpoint(
     };
 
     if let Some(tls) = &info.tls_connector {
-        let server_name = info
-            .server_name
-            .clone()
-            .unwrap_or_else(|| match &info.endpoint {
-                crate::backend::BackendEndpoint::Tcp { host, .. } => host.clone(),
-                _ => "localhost".to_string(),
-            });
-
-        // Use rustls::pki_types::ServerName
-        let server_name =
-            tokio_rustls::rustls::pki_types::ServerName::try_from(server_name.clone())
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("Invalid SNI: {}", server_name),
-                    )
-                })?
-                .to_owned();
-
+        let server_name = match &info.tls_server_name {
+            Some(sni) => sni.clone(),
+            None => tokio_rustls::rustls::pki_types::ServerName::try_from("localhost".to_string())
+                .unwrap(),
+        };
         let tls_stream = tls.connect(server_name, stream).await?;
-        Ok(BackendStream::boxed(Box::pin(tls_stream)))
+        Ok(BackendStream::tls(tls_stream))
     } else {
         Ok(stream)
     }
