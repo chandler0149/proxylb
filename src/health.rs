@@ -14,10 +14,9 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::backend::{BackendPool, PooledConn};
+use crate::backend::BackendPool;
 use crate::config::HealthCheckConfig;
-use crate::outbound::{BackendStream, TargetAddr};
-use std::sync::atomic::Ordering;
+use crate::outbound::TargetAddr;
 
 /// Target for the health check probe.
 #[derive(Clone)]
@@ -106,8 +105,8 @@ async fn check_all_backends(pool: &BackendPool, target: &ProbeTarget, timeout: D
 
     let mut handles = Vec::with_capacity(backends.len());
 
-    for (index, info, _healthy, _enabled) in backends {
-        if info.force_healthy {
+    for (index, info, _healthy, enabled) in backends {
+        if !enabled || info.force_healthy {
             continue;
         }
         let pool = pool.clone();
@@ -137,46 +136,11 @@ async fn check_single_backend(
     let start = Instant::now();
 
     let result = async {
-        let pc = pool.get_pooled_connection(index);
-        let mut base_latency = std::time::Duration::ZERO;
-        let mut try_fresh = true;
-        let mut stream_res: std::io::Result<BackendStream> =
-            Err(std::io::Error::new(std::io::ErrorKind::Other, "no pool"));
-
-        if let Some(PooledConn {
-            stream: Some(pooled),
-            ref traffic,
-        }) = pc
-        {
-            base_latency = pooled.base_latency;
-            match info.connect_target_pooled(pooled, &target.addr).await {
-                Ok(s) => {
-                    traffic.pool_hits.fetch_add(1, Ordering::Relaxed);
-                    try_fresh = false;
-                    stream_res = Ok(s);
-                }
-                Err(_) => {
-                    base_latency = std::time::Duration::ZERO;
-                    traffic.pool_stale.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        } else if let Some(PooledConn {
-            stream: None,
-            ref traffic,
-        }) = pc
-        {
-            if !info.is_direct() {
-                traffic.pool_misses.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        if try_fresh {
-            stream_res = info.connect_target_fresh(&target.addr, timeout).await;
-        }
-
-        let stream = stream_res?;
-
-        let handshake_latency = base_latency + start.elapsed();
+        // Probe with a fresh connection so health checks verify end-to-end
+        // reachability without stealing pre-warmed connections or polluting
+        // data-plane pool_hits / pool_misses / pool_stale counters.
+        let stream = info.connect_target_fresh(&target.addr, timeout).await?;
+        let handshake_latency = start.elapsed();
 
         let res = if let Some(config) = tls_config.clone() {
             let connector = TlsConnector::from(config);

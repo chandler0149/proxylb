@@ -88,7 +88,25 @@ pub(super) async fn refill_pool_task(
     let mut pending_stream: Option<BackendStream> = None;
 
     loop {
-        while join_set.len() < target && pending_stream.is_none() {
+        if let Some(stream) = pending_stream.take() {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                res = rt_chg_signal.changed() => {
+                    if res.is_err() { return; }
+                    drain_pool(&rx);
+                    join_set.abort_all();
+                    tracing::info!(backend = %info.name, "connection pool drained due to route change");
+                }
+                res = tx.send_async(stream) => {
+                    if res.is_err() { return; }
+                    tracing::trace!(backend = %info.name, "pool refilled");
+                }
+            }
+            continue;
+        }
+
+        while join_set.len() < target {
             let info = info.clone();
             join_set.spawn(async move {
                 let res = allocate_backend_resource(&info).await;
@@ -106,23 +124,20 @@ pub(super) async fn refill_pool_task(
                 if res.is_err() { return; }
                 drain_pool(&rx);
                 join_set.abort_all();
-                pending_stream = None;
                 tracing::info!(backend = %info.name, "connection pool drained due to route change");
             }
-            res = async {
-                if let Some(stream) = pending_stream.take() {
-                    tx.send_async(stream).await.map_err(|e| e.into_inner())
-                } else {
-                    std::future::pending().await
-                }
-            } => {
-                if res.is_err() { return; }
-                tracing::trace!(backend = %info.name, "pool refilled");
-            }
-            Some(res) = join_set.join_next(), if pending_stream.is_none() => {
+            Some(res) = join_set.join_next() => {
                 match res {
                     Ok(Ok(stream)) => {
-                        pending_stream = Some(stream);
+                        match tx.try_send(stream) {
+                            Ok(()) => {
+                                tracing::trace!(backend = %info.name, "pool refilled");
+                            }
+                            Err(flume::TrySendError::Full(stream)) => {
+                                pending_stream = Some(stream);
+                            }
+                            Err(flume::TrySendError::Disconnected(_)) => return,
+                        }
                     }
                     Ok(Err(e)) => {
                         tracing::debug!(

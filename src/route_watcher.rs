@@ -44,9 +44,45 @@ pub fn start_route_watcher(
                     }
                     let mtype = nlh.nlmsg_type;
                     if mtype == libc::RTM_NEWROUTE || mtype == libc::RTM_DELROUTE {
-                        tracing::info!("OS route change detected (type: {})", mtype);
-                        changed = true;
-                        break;
+                        #[repr(C)]
+                        struct RtMsg {
+                            rtm_family: u8,
+                            rtm_dst_len: u8,
+                            rtm_src_len: u8,
+                            rtm_tos: u8,
+                            rtm_table: u8,
+                            rtm_protocol: u8,
+                            rtm_scope: u8,
+                            rtm_type: u8,
+                            rtm_flags: u32,
+                        }
+                        const RT_TABLE_LOCAL: u8 = 255;
+                        const RTN_UNICAST: u8 = 1;
+                        const RTM_F_CLONED: u32 = 0x200;
+
+                        let hdr_size = std::mem::size_of::<libc::nlmsghdr>();
+                        let rtm_size = std::mem::size_of::<RtMsg>();
+                        if (nlh.nlmsg_len as usize) >= hdr_size + rtm_size
+                            && offset + hdr_size + rtm_size <= n as usize
+                        {
+                            let rtm = std::ptr::read_unaligned(
+                                buf.as_ptr().add(offset + hdr_size) as *const RtMsg,
+                            );
+                            // Ignore kernel-cloned cache/PMTU routes, local table, and non-unicast routes
+                            // so routine IPv6/TCP route cache churn does not repeatedly drain pools.
+                            let is_cloned = (rtm.rtm_flags & RTM_F_CLONED) != 0;
+                            let is_local_table =
+                                rtm.rtm_table == RT_TABLE_LOCAL || rtm.rtm_table == 0;
+                            if !is_cloned && !is_local_table && rtm.rtm_type == RTN_UNICAST {
+                                tracing::info!(
+                                    "OS route change detected (type: {}, table: {})",
+                                    mtype,
+                                    rtm.rtm_table
+                                );
+                                changed = true;
+                                break;
+                            }
+                        }
                     }
                     offset += (nlh.nlmsg_len as usize + 3) & !3; // ALIGN
                 }

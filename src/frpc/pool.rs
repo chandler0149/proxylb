@@ -89,7 +89,20 @@ async fn refill_frpc_pool_task(
     let mut pending_stream: Option<FrpWorkStream> = None;
 
     loop {
-        while join_set.len() < target && pending_stream.is_none() {
+        if let Some(stream) = pending_stream.take() {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                res = tx.send_async(stream) => {
+                    if res.is_err() {
+                        return; // Pool receiver dropped
+                    }
+                }
+            }
+            continue;
+        }
+
+        while join_set.len() < target {
             let conn = connector.clone();
             join_set.spawn(async move {
                 let res = conn.connect_pooled().await;
@@ -103,21 +116,16 @@ async fn refill_frpc_pool_task(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            res = async {
-                if let Some(stream) = pending_stream.take() {
-                    tx.send_async(stream).await.map_err(|e| e.into_inner())
-                } else {
-                    std::future::pending().await
-                }
-            } => {
-                if res.is_err() {
-                    return; // Pool receiver dropped
-                }
-            }
-            Some(res) = join_set.join_next(), if pending_stream.is_none() => {
+            Some(res) = join_set.join_next() => {
                 match res {
                     Ok(Ok(stream)) => {
-                        pending_stream = Some(stream);
+                        match tx.try_send(stream) {
+                            Ok(()) => {}
+                            Err(flume::TrySendError::Full(stream)) => {
+                                pending_stream = Some(stream);
+                            }
+                            Err(flume::TrySendError::Disconnected(_)) => return,
+                        }
                     }
                     Ok(Err(e)) => {
                         tracing::debug!(error = %e, "frpc pool refill connect failed");
