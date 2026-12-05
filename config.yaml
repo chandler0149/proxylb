@@ -1,4 +1,4 @@
-# ProxyLB Configuration
+# RaptorLB Configuration
 # ---------------------
 # A high-performance proxy load balancer with multi-protocol inbound support.
 
@@ -11,7 +11,7 @@ filter:
     - url: "https://raw.githubusercontent.com/217heidai/adblockfilters/main/rules/adblockdns.txt"
       tag: "AdblockDNS"
   files:
-    - "/etc/proxylb/custom-blocklist.txt"
+    - "/etc/raptorlb/custom-blocklist.txt"
 
 # Global frpc configuration (compatible with fatedier/frp frps)
 # Allows exposing local inbounds to one or more remote frps servers using a
@@ -26,22 +26,25 @@ filter:
 #   tls                   - Enable TLS transport to frps (default: false)
 #   tls_custom_first_byte - Prepend 0x17 FRP_TLS_HEAD_BYTE before TLS handshake (default: false)
 #   user                  - Optional frpc user prefix for proxy names
+#   hooks                 - Optional list of hook names triggered on frpc login and disconnect
 frpc:
   - name: "frps-hk"
     endpoint: "frps-hk.example.com:7000"
-    user: "proxylb-hk"            # Optional frpc user (sent in Login & prefixed to proxy names as "<user>.<name>")
+    user: "raptorlb-hk"            # Optional frpc user (sent in Login & prefixed to proxy names as "<user>.<name>")
     key: "my-frps-auth-token"
     pool_count: 5
     tcp_mux: true
     tls: false
+    hooks: ["notify_script"]
   - name: "frps-us"
     endpoint: "frps-us.example.com:7000"
-    user: "proxylb-us"
+    user: "raptorlb-us"
     key: "another-frps-token"
     pool_count: 8
     tcp_mux: true
     tls: true
     tls_custom_first_byte: false
+    hooks: ["notify_script"]
 
 # Multiple Inbound Listeners Reference
 # ------------------------------------
@@ -101,15 +104,15 @@ inbounds:
     # no `route` — falls back to global failover_order
 
   - type: socks5
-    listen: "unix:///tmp/proxylb-socks5.sock"
+    listen: "unix:///tmp/raptorlb-socks5.sock"
 
   - type: shadowsocks
-    listen: "unix:///tmp/proxylb-ss.sock"
+    listen: "unix:///tmp/raptorlb-ss.sock"
     password: "another-password"
     method: "chacha20-ietf-poly1305"
 
   - type: http
-    listen: "unix:///tmp/proxylb-http.sock"
+    listen: "unix:///tmp/raptorlb-http.sock"
 
 
 # Global outbound interface to bind to (selection logic: backend specific -> global -> default)
@@ -311,7 +314,7 @@ health_check:
 hooks:
   - name: "notify_script"
     type: script
-    script_path: "/etc/proxylb/notify.sh"
+    script_path: "/etc/raptorlb/notify.sh"
 
 # Web status dashboard
 web:

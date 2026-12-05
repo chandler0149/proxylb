@@ -1,5 +1,5 @@
 # Variables
-APP_NAME := proxylb
+APP_NAME := raptorlb
 CARGO := cargo
 PGO_DIR := $(CURDIR)/pgo-data
 UNAME_S := $(shell uname -s)
@@ -46,7 +46,7 @@ ali: web
 	RUSTFLAGS="-C target-cpu=x86-64-v4" $(CARGO) build --target=$(AMD64_TARGET) --release $(FEATURES)
 
 docker:
-	docker build -t proxylb .
+	docker build -t raptorlb .
 
 ## Remove build artifacts
 clean:
@@ -72,22 +72,22 @@ pgo: pgo_clean
 	@echo "══════════════════════════════════════════════════════════════"
 	@echo " Stage 2/3: Collecting profile data via benchmark"
 	@echo "══════════════════════════════════════════════════════════════"
-	@killall -9 proxylb 2>/dev/null || true
+	@killall -9 raptorlb 2>/dev/null || true
 	@killall -9 dummy_uds_backend 2>/dev/null || true
 	@killall -9 benchmark_cps 2>/dev/null || true
-	@rm -f /tmp/mock_socks5.sock /tmp/proxylb_bench.sock
+	@rm -f /tmp/mock_socks5.sock /tmp/raptorlb_bench.sock
 	@echo "Starting mock backend..."
 	@taskset -c 6 ./target/release/dummy_uds_backend /tmp/mock_socks5.sock > /dev/null 2>&1 &
 	@sleep 1
-	@echo "Starting instrumented ProxyLB..."
+	@echo "Starting instrumented RaptorLB..."
 	@/usr/bin/rm -rf /tmp/bench.log
-	@LLVM_PROFILE_FILE="$(PGO_DIR)/proxylb_%m_%p.profraw" \
-		./target/release/proxylb -c ./bench/bench_config.yaml --log-level info > /tmp/bench.log 2>&1 &
+	@LLVM_PROFILE_FILE="$(PGO_DIR)/raptorlb_%m_%p.profraw" \
+		./target/release/raptorlb -c ./bench/bench_config.yaml --log-level info > /tmp/bench.log 2>&1 &
 	@sleep 5
 	@echo "Running benchmark workload (profile collection)..."
 	@if [ "$(BENCH_UDS)" = "1" ]; then \
 		taskset -c 5 ./target/release/benchmark_cps \
-			--proxy-uds /tmp/proxylb_bench.sock \
+			--proxy-uds /tmp/raptorlb_bench.sock \
 			--target-host 127.0.0.1 --target-port 10800 \
 			--concurrency 300 --duration 10 --random-domains; \
 	else \
@@ -97,12 +97,12 @@ pgo: pgo_clean
 			--concurrency 300 --duration 10 --random-domains; \
 	fi
 	@echo "Stopping instrumented processes..."
-	@killall proxylb 2>/dev/null || true
+	@killall raptorlb 2>/dev/null || true
 	@sleep 2
-	@killall -9 proxylb 2>/dev/null || true
+	@killall -9 raptorlb 2>/dev/null || true
 	@killall -9 dummy_uds_backend 2>/dev/null || true
 	@killall -9 benchmark_cps 2>/dev/null || true
-	@rm -f /tmp/mock_socks5.sock /tmp/proxylb_bench.sock
+	@rm -f /tmp/mock_socks5.sock /tmp/raptorlb_bench.sock
 	@echo ""
 	@echo "Merging profile data..."
 	@LLVM_PROFDATA=$$(find $$(rustc --print sysroot) -name llvm-profdata -type f 2>/dev/null | head -n1); \
@@ -120,19 +120,19 @@ pgo: pgo_clean
 		$(CARGO) build --release $(FEATURES)
 	@echo ""
 	@echo "══════════════════════════════════════════════════════════════"
-	@echo " PGO build complete! Binary: target/release/proxylb"
+	@echo " PGO build complete! Binary: target/release/raptorlb"
 	@echo "══════════════════════════════════════════════════════════════"
 	@make bench_clean
 	@echo "Starting Rust SOCKS5 mock backend..."
 	@taskset -c 6 ./target/release/dummy_uds_backend /tmp/mock_socks5.sock > /dev/null 2>&1 &
 	@sleep 1
-	@echo "Starting ProxyLB in release mode..."
-	@./target/release/proxylb -c ./bench/bench_config.yaml --log-level info > /tmp/bench.log 2>&1 &
+	@echo "Starting RaptorLB in release mode..."
+	@./target/release/raptorlb -c ./bench/bench_config.yaml --log-level info > /tmp/bench.log 2>&1 &
 	@sleep 5
 	@echo "Running Rust SOCKS5 CPS benchmark..."
 	@if [ "$(BENCH_UDS)" = "1" ]; then \
 	taskset -c 5	./target/release/benchmark_cps \
-			--proxy-uds /tmp/proxylb_bench.sock \
+			--proxy-uds /tmp/raptorlb_bench.sock \
 			--target-host 127.0.0.1 --target-port 10800 \
 			--concurrency 300 --duration 10 --random-domains; \
 	else \
@@ -142,10 +142,10 @@ pgo: pgo_clean
 			--concurrency 300 --duration 10 --random-domains; \
 	fi
 	@echo "Cleaning up processes..."
-	@killall -9 proxylb 2>/dev/null || true
+	@killall -9 raptorlb 2>/dev/null || true
 	@killall -9 dummy_uds_backend 2>/dev/null || true
 	@killall -9 benchmark_cps 2>/dev/null || true
-	@rm -f /tmp/mock_socks5.sock /tmp/proxylb_bench.sock
+	@rm -f /tmp/mock_socks5.sock /tmp/raptorlb_bench.sock
 	@echo "Benchmark complete."
 
 
@@ -169,20 +169,20 @@ bench_run:
 		exit 1; \
 	fi
 	@echo "Starting SOCKS5 CPS benchmark..."
-	@killall -9 proxylb 2>/dev/null || true
+	@killall -9 raptorlb 2>/dev/null || true
 	@killall -9 dummy_uds_backend 2>/dev/null || true
 	@killall -9 benchmark_cps 2>/dev/null || true
-	@rm -f /tmp/mock_socks5.sock /tmp/proxylb_bench.sock
+	@rm -f /tmp/mock_socks5.sock /tmp/raptorlb_bench.sock
 	@echo "Starting Rust SOCKS5 mock backend..."
 	@taskset -c 6 ./target/release/dummy_uds_backend /tmp/mock_socks5.sock > /dev/null 2>&1 &
 	@sleep 1
-	@echo "Starting ProxyLB in release mode..."
-	@./target/release/proxylb -c ./bench/bench_config.yaml --log-level info > bench.log 2>&1 &
+	@echo "Starting RaptorLB in release mode..."
+	@./target/release/raptorlb -c ./bench/bench_config.yaml --log-level info > bench.log 2>&1 &
 	@sleep 5
 	@echo "Running Rust SOCKS5 CPS benchmark..."
 	@if [ "$(BENCH_UDS)" = "1" ]; then \
 		taskset -c 5 ./target/release/benchmark_cps \
-			--proxy-uds /tmp/proxylb_bench.sock \
+			--proxy-uds /tmp/raptorlb_bench.sock \
 			--target-host 127.0.0.1 --target-port 10800 \
 			--concurrency 300 --duration 10 --random-domains; \
 	else \
@@ -192,19 +192,19 @@ bench_run:
 			--concurrency 300 --duration 10 --random-domains; \
 	fi
 	@echo "Cleaning up processes..."
-	@killall -9 proxylb 2>/dev/null || true
+	@killall -9 raptorlb 2>/dev/null || true
 	@killall -9 dummy_uds_backend 2>/dev/null || true
 	@killall -9 benchmark_cps 2>/dev/null || true
-	@rm -f /tmp/mock_socks5.sock /tmp/proxylb_bench.sock
+	@rm -f /tmp/mock_socks5.sock /tmp/raptorlb_bench.sock
 	@echo "Benchmark complete."
 
 ## Clean SOCKS5 CPS Benchmark processes and sockets
 bench_clean:
 	@echo "Cleaning up SOCKS5 benchmark processes and sockets..."
-	@killall -9 proxylb 2>/dev/null || true
+	@killall -9 raptorlb 2>/dev/null || true
 	@killall -9 dummy_uds_backend 2>/dev/null || true
 	@killall -9 benchmark_cps 2>/dev/null || true
-	@rm -f /tmp/mock_socks5.sock /tmp/proxylb_bench.sock
+	@rm -f /tmp/mock_socks5.sock /tmp/raptorlb_bench.sock
 
 ## Show help
 help:

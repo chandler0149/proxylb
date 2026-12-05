@@ -1,6 +1,6 @@
 [package]
-name = "proxylb"
-version = "1.4.4"
+name = "raptorlb"
+version = "1.5.1"
 edition = "2024"
 description = "High-performance SOCKS5 proxy load balancer with Shadowsocks inbound support"
 
@@ -10,9 +10,6 @@ tokio = { version = "1.52.3", features = ["full"] }
 
 # Shadowsocks protocol codec
 shadowsocks = { version = "1.24", features = ["aead-cipher-extra"] }
-
-# SOCKS5 server
-fast-socks5 = "1.0.0"
 
 # MTProto Server implementation
 mtproto-server = { path = "./submodules/telemt/mtproto-server" }

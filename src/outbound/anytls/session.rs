@@ -45,7 +45,7 @@ impl Session {
         tls.write_all(&auth_req).await?;
 
         // 2. Send cmdSettings
-        let settings_data = b"v=2\nclient=proxylb/1.4.1\npadding-md5=";
+        let settings_data = b"v=2\nclient=raptorlb/1.4.1\npadding-md5=";
         let mut settings_frame = BytesMut::new();
         encode_frame_header(
             CMD_SETTINGS,

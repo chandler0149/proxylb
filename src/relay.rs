@@ -46,9 +46,54 @@ impl<'a, const N: usize> StackVec<'a, N> {
 
 static BUFFER_POOL: OnceLock<ArrayQueue<Box<[u8]>>> = OnceLock::new();
 const BUFFER_SIZE: usize = 65536;
+/// Flush accumulated byte counts to shared atomics every 256 KB (and unconditionally on Drop)
+/// to eliminate cross-core MESI cache-line bouncing on every read/write/splice call.
+const COUNTER_BATCH_BYTES: u64 = 256 * 1024;
 
 fn get_buffer_pool() -> &'static ArrayQueue<Box<[u8]>> {
     BUFFER_POOL.get_or_init(|| ArrayQueue::new(1024))
+}
+
+#[cfg(target_os = "linux")]
+static PIPE_POOL: OnceLock<ArrayQueue<(OwnedFd, OwnedFd)>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn get_pipe_pool() -> &'static ArrayQueue<(OwnedFd, OwnedFd)> {
+    PIPE_POOL.get_or_init(|| ArrayQueue::new(4096))
+}
+
+struct CounterBatchGuard<'a, 'b> {
+    counters: &'a StackVec<'b, 4>,
+    pending: u64,
+}
+
+impl<'a, 'b> CounterBatchGuard<'a, 'b> {
+    #[inline]
+    fn new(counters: &'a StackVec<'b, 4>) -> Self {
+        Self {
+            counters,
+            pending: 0,
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, n: u64) {
+        self.pending += n;
+        if self.pending >= COUNTER_BATCH_BYTES {
+            self.counters.increment_all(self.pending);
+            self.pending = 0;
+        }
+    }
+}
+
+impl Drop for CounterBatchGuard<'_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.pending > 0 {
+            self.counters.increment_all(self.pending);
+            self.pending = 0;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -140,13 +185,13 @@ pub fn init_deferred_dropper(closer_core: Option<usize>) {
     let _ = STREAM_DROP_TX.set(tx);
 
     std::thread::Builder::new()
-        .name("proxylb-fd-closer".into())
+        .name("raptorlb-fd-closer".into())
         .spawn(move || {
             if let Some(core_num) = closer_core {
                 if let Some(core_ids) = core_affinity::get_core_ids() {
                     if let Some(core_id) = core_ids.into_iter().find(|c| c.id == core_num) {
                         if core_affinity::set_for_current(core_id) {
-                            tracing::info!("proxylb-fd-closer pinned to CPU core {}", core_num);
+                            tracing::info!("raptorlb-fd-closer pinned to CPU core {}", core_num);
                         }
                     }
                 }
@@ -212,12 +257,17 @@ struct TransferState<'a> {
     pos: usize,
     cap: usize,
     amt: u64,
+    pending_counter_bytes: u64,
     buf: Option<Box<[u8]>>,
     counters: &'a StackVec<'a, 4>,
 }
 
 impl<'a> Drop for TransferState<'a> {
     fn drop(&mut self) {
+        if self.pending_counter_bytes > 0 {
+            self.counters.increment_all(self.pending_counter_bytes);
+            self.pending_counter_bytes = 0;
+        }
         if let Some(buf) = self.buf.take() {
             let _ = get_buffer_pool().push(buf);
         }
@@ -235,6 +285,7 @@ impl<'a> TransferState<'a> {
             pos: 0,
             cap: 0,
             amt: 0,
+            pending_counter_bytes: 0,
             buf: Some(buf),
             counters,
         }
@@ -285,7 +336,11 @@ where
                 std::task::Poll::Ready(Ok(n)) => {
                     state.pos += n;
                     state.amt += n as u64;
-                    state.counters.increment_all(n as u64);
+                    state.pending_counter_bytes += n as u64;
+                    if state.pending_counter_bytes >= COUNTER_BATCH_BYTES {
+                        state.counters.increment_all(state.pending_counter_bytes);
+                        state.pending_counter_bytes = 0;
+                    }
                 }
                 std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
                 std::task::Poll::Pending => return std::task::Poll::Pending,
@@ -409,16 +464,24 @@ pub struct PreallocatedPipes {
 }
 
 #[cfg(target_os = "linux")]
+#[inline]
+fn acquire_pipe_pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    if let Some(pair) = get_pipe_pool().pop() {
+        return Ok(pair);
+    }
+    let (rd, wr) = create_pipe()?;
+    Ok((OwnedFd(rd), OwnedFd(wr)))
+}
+
+#[cfg(target_os = "linux")]
 pub fn create_preallocated_pipes() -> Option<PreallocatedPipes> {
-    let (p1_rd, p1_wr) = create_pipe().ok()?;
-    // Wrap immediately so the FDs are closed if the second pipe() call fails.
-    let (pipe1_rd, pipe1_wr) = (OwnedFd(p1_rd), OwnedFd(p1_wr));
-    let (p2_rd, p2_wr) = create_pipe().ok()?;
+    let (pipe1_rd, pipe1_wr) = acquire_pipe_pair().ok()?;
+    let (pipe2_rd, pipe2_wr) = acquire_pipe_pair().ok()?;
     Some(PreallocatedPipes {
         pipe1_rd,
         pipe1_wr,
-        pipe2_rd: OwnedFd(p2_rd),
-        pipe2_wr: OwnedFd(p2_wr),
+        pipe2_rd,
+        pipe2_wr,
     })
 }
 
@@ -453,23 +516,25 @@ fn create_pipe() -> std::io::Result<(RawFd, RawFd)> {
 }
 
 #[cfg(target_os = "linux")]
-struct DeferredFd(Option<OwnedFd>);
-
-#[cfg(target_os = "linux")]
-impl Drop for DeferredFd {
-    fn drop(&mut self) {
-        if let Some(fd) = self.0.take() {
-            defer_drop(fd);
-        }
-    }
+struct RecyclablePipe {
+    pair: Option<(OwnedFd, OwnedFd)>,
+    clean_empty: bool,
 }
 
 #[cfg(target_os = "linux")]
-impl std::ops::Deref for DeferredFd {
-    type Target = OwnedFd;
-
-    fn deref(&self) -> &Self::Target {
-        self.0.as_ref().unwrap()
+impl Drop for RecyclablePipe {
+    fn drop(&mut self) {
+        if let Some(pair) = self.pair.take() {
+            if self.clean_empty {
+                // Pipe is guaranteed empty — return to global lock-free pool.
+                if let Err(unpushed) = get_pipe_pool().push(pair) {
+                    defer_drop(unpushed);
+                }
+            } else {
+                // Mid-stream error/cancellation may have left unread bytes in the pipe; close it.
+                defer_drop(pair);
+            }
+        }
     }
 }
 
@@ -483,9 +548,13 @@ async fn splice_one_way<'a>(
 ) -> std::io::Result<u64> {
     use std::os::unix::io::AsRawFd;
 
-    // Wrap the FDs so they are sent to the fd-closer thread when dropped.
-    let pipe_rd = DeferredFd(Some(pipe_rd));
-    let pipe_wr = DeferredFd(Some(pipe_wr));
+    let pipe_rd_fd = pipe_rd.as_raw_fd();
+    let pipe_wr_fd = pipe_wr.as_raw_fd();
+    let mut pipe_guard = RecyclablePipe {
+        pair: Some((pipe_rd, pipe_wr)),
+        clean_empty: true,
+    };
+    let mut batch_counters = CounterBatchGuard::new(counters);
 
     let mut total_bytes = 0;
     let r_fd = r_stream.as_raw_fd();
@@ -494,6 +563,9 @@ async fn splice_one_way<'a>(
     let _shutdown_guard = ShutdownGuard(w_fd);
 
     loop {
+        // Pipe is completely empty at the top of each loop iteration.
+        pipe_guard.clean_empty = true;
+
         // Wait for readability on read stream, then splice from read stream into the pipe
         let res = r_stream
             .async_io(tokio::io::Interest::READABLE, || {
@@ -501,18 +573,14 @@ async fn splice_one_way<'a>(
                     libc::splice(
                         r_fd,
                         std::ptr::null_mut(),
-                        pipe_wr.as_raw_fd(),
+                        pipe_wr_fd,
                         std::ptr::null_mut(),
                         1048576, // 1M chunk size
                         libc::SPLICE_F_NONBLOCK | libc::SPLICE_F_MOVE,
                     )
                 };
                 if res < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::WouldBlock {
-                        return Err(err);
-                    }
-                    return Err(err);
+                    return Err(std::io::Error::last_os_error());
                 }
                 Ok(res)
             })
@@ -520,8 +588,11 @@ async fn splice_one_way<'a>(
 
         let spliced = res as usize;
         if spliced == 0 {
-            break; // EOF
+            break; // Clean EOF — pipe is empty and safe to recycle!
         }
+
+        // Bytes are now inside the kernel pipe until fully drained below.
+        pipe_guard.clean_empty = false;
 
         // Splice out of the pipe into the write stream
         let mut written = 0;
@@ -530,7 +601,7 @@ async fn splice_one_way<'a>(
                 .async_io(tokio::io::Interest::WRITABLE, || {
                     let res = unsafe {
                         libc::splice(
-                            pipe_rd.as_raw_fd(),
+                            pipe_rd_fd,
                             std::ptr::null_mut(),
                             w_fd,
                             std::ptr::null_mut(),
@@ -539,19 +610,16 @@ async fn splice_one_way<'a>(
                         )
                     };
                     if res < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() == std::io::ErrorKind::WouldBlock {
-                            return Err(err);
-                        }
-                        return Err(err);
+                        return Err(std::io::Error::last_os_error());
                     }
                     Ok(res)
                 })
                 .await?;
-            written += res as usize;
+            let n = res as usize;
+            written += n;
+            total_bytes += n as u64;
+            batch_counters.add(n as u64);
         }
-        total_bytes += written as u64;
-        counters.increment_all(written as u64);
     }
     Ok(total_bytes)
 }
@@ -567,10 +635,9 @@ pub async fn splice_bidirectional_with_pipes<'a>(
     let (pipe1_rd, pipe1_wr, pipe2_rd, pipe2_wr) = match pipes {
         Some(p) => (p.pipe1_rd, p.pipe1_wr, p.pipe2_rd, p.pipe2_wr),
         None => {
-            let (p1_rd, p1_wr) = create_pipe()?;
-            let (pipe1_rd, pipe1_wr) = (OwnedFd(p1_rd), OwnedFd(p1_wr));
-            let (p2_rd, p2_wr) = create_pipe()?;
-            (pipe1_rd, pipe1_wr, OwnedFd(p2_rd), OwnedFd(p2_wr))
+            let (pipe1_rd, pipe1_wr) = acquire_pipe_pair()?;
+            let (pipe2_rd, pipe2_wr) = acquire_pipe_pair()?;
+            (pipe1_rd, pipe1_wr, pipe2_rd, pipe2_wr)
         }
     };
 
@@ -579,4 +646,74 @@ pub async fn splice_bidirectional_with_pipes<'a>(
 
     let (res_ab, res_ba) = tokio::join!(task_a_to_b, task_b_to_a);
     Ok((res_ab?, res_ba?))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn test_pipe_pool_recycling_and_batched_counter_flush() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Transfer > 512 KB to exercise both mid-transfer 256 KB batch flushes and final Drop flush.
+        let payload = vec![0x5Au8; 600 * 1024];
+        let payload_clone = payload.clone();
+
+        let server_task = tokio::spawn(async move {
+            let (mut srv, _) = listener.accept().await.unwrap();
+            let mut received = vec![0u8; payload_clone.len()];
+            srv.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, payload_clone);
+            srv.write_all(&received[..12345]).await.unwrap();
+            srv.shutdown().await.unwrap();
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let up_counter = std::sync::Arc::new(AtomicU64::new(0));
+        let down_counter = std::sync::Arc::new(AtomicU64::new(0));
+        let up_c = up_counter.clone();
+        let down_c = down_counter.clone();
+
+        let relay_task = tokio::spawn(async move {
+            let (inbound, _) = proxy_listener.accept().await.unwrap();
+            let outbound = TcpStream::connect(addr).await.unwrap();
+            let mut up_vec = StackVec::<4>::new();
+            up_vec.push(&*up_c);
+            let mut down_vec = StackVec::<4>::new();
+            down_vec.push(&*down_c);
+
+            splice_bidirectional_with_pipes(
+                RawStreamRef::Tcp(&inbound),
+                RawStreamRef::Tcp(&outbound),
+                None,
+                &up_vec,
+                &down_vec,
+            )
+            .await
+            .unwrap()
+        });
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client.write_all(&payload).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp.len(), 12345);
+
+        server_task.await.unwrap();
+        let (up_bytes, down_bytes) = relay_task.await.unwrap();
+        assert_eq!(up_bytes, payload.len() as u64);
+        assert_eq!(down_bytes, 12345);
+        assert_eq!(up_counter.load(Ordering::Relaxed), payload.len() as u64);
+        assert_eq!(down_counter.load(Ordering::Relaxed), 12345);
+        // Clean EOF should have returned pipes into PIPE_POOL.
+        assert!(!get_pipe_pool().is_empty());
+    }
 }

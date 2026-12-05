@@ -1,8 +1,6 @@
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio_util::sync::CancellationToken;
 
-use super::BoundListener;
 use crate::backend::BackendPool;
 use crate::outbound::TargetAddr;
 
@@ -11,57 +9,6 @@ use mtproto_server::handshake::*;
 use mtproto_server::protocol::constants::{self, *};
 use mtproto_server::protocol::tls;
 use mtproto_server::stream::{CryptoReader, CryptoWriter, FakeTlsReader, FakeTlsWriter};
-
-pub async fn run_mtproto_inbound(
-    listen_addr: String,
-    pool: BackendPool,
-    stats: Arc<crate::backend::InboundStats>,
-    local_filter_manager: Option<Arc<crate::filter::FilterManager>>,
-    secret_hex: String,
-    _tls_cfg: Option<crate::config::TlsServerConfig>,
-    route_idx: Option<usize>,
-    cancel: CancellationToken,
-    prebound_uds: Option<std::os::unix::net::UnixListener>,
-) -> anyhow::Result<()> {
-    let mut secret = [0u8; MTPROTO_SECRET_BYTES];
-    let decoded = (0..secret_hex.len())
-        .step_by(2)
-        .filter_map(|i| u8::from_str_radix(&secret_hex[i..i + 2], 16).ok())
-        .collect::<Vec<u8>>();
-    if decoded.len() == MTPROTO_SECRET_BYTES {
-        secret.copy_from_slice(&decoded);
-    } else {
-        anyhow::bail!("Invalid mtproto secret length, must be 32 hex chars");
-    }
-
-    let listener = BoundListener::bind(&listen_addr, prebound_uds).await?;
-    tracing::info!(listen = %listen_addr, "MTProto inbound listener started");
-
-    crate::inbound::run_accept_loop(listener, cancel, "MTProto", move |stream, client_id| {
-        let pool = pool.clone();
-        let stats = Arc::clone(&stats);
-        let secret = secret.clone();
-        let local_filter_manager = local_filter_manager.clone();
-
-        async move {
-            if let Err(e) = handle_mtproto_connection(
-                stream,
-                client_id.clone(),
-                pool,
-                stats,
-                local_filter_manager.clone(),
-                secret,
-                SecureRandom::new(),
-                route_idx,
-            )
-            .await
-            {
-                tracing::debug!(client = %client_id, error = %e, "MTProto connection failed");
-            }
-        }
-    })
-    .await
-}
 
 struct PeekStream<S> {
     inner: S,

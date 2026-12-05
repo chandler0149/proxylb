@@ -231,7 +231,7 @@ async fn static_handler(uri: Uri) -> impl IntoResponse {
 async fn api_info() -> impl IntoResponse {
     Json(serde_json::json!({
         "status": "ok",
-        "name": "ProxyLB API",
+        "name": "RaptorLB API",
         "version": concat!(env!("CARGO_PKG_VERSION"), "-", env!("GIT_HASH"))
     }))
 }
@@ -392,7 +392,7 @@ mod tests {
         )
         .unwrap();
 
-        let listen_addr = "unix://tmp/proxylb_api.sock".to_string();
+        let listen_addr = "unix://tmp/raptorlb_api.sock".to_string();
 
         // Spawn the server in the background
         let pool_clone = pool.clone();
@@ -404,11 +404,11 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
         // Verify socket file exists
-        assert!(std::path::Path::new("/tmp/proxylb_api.sock").exists());
+        assert!(std::path::Path::new("/tmp/raptorlb_api.sock").exists());
 
         // Cleanup
         handle.abort();
-        let _ = tokio::fs::remove_file("/tmp/proxylb_api.sock").await;
+        let _ = tokio::fs::remove_file("/tmp/raptorlb_api.sock").await;
     }
 }
 

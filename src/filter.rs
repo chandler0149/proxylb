@@ -276,11 +276,21 @@ mod imp {
                 local_contents.push(db_rules);
             }
 
-            let remote = self.cached_remote_contents.read().await;
-            let remote_contents: Vec<&str> = remote.values().map(|s| s.as_str()).collect();
-            let local_contents_str: Vec<&str> = local_contents.iter().map(|s| s.as_str()).collect();
-            let engine = build_engine_from_contents(&local_contents_str, &remote_contents);
-            self.engine.store(Arc::new(engine));
+            let remote_vec: Vec<String> = {
+                let remote = self.cached_remote_contents.read().await;
+                remote.values().cloned().collect()
+            };
+
+            // Offload CPU-bound Adblock/domain rule parsing & radix/set construction to blocking pool
+            if let Ok(engine) = tokio::task::spawn_blocking(move || {
+                let remote_refs: Vec<&str> = remote_vec.iter().map(|s| s.as_str()).collect();
+                let local_refs: Vec<&str> = local_contents.iter().map(|s| s.as_str()).collect();
+                build_engine_from_contents(&local_refs, &remote_refs)
+            })
+            .await
+            {
+                self.engine.store(Arc::new(engine));
+            }
         }
 
         pub fn set_enabled(&self, enabled: bool) {
@@ -584,7 +594,7 @@ mod imp {
             let request = format!(
                 "GET {} HTTP/1.1\r\n\
              Host: {}\r\n\
-             User-Agent: proxylb/1.2.0\r\n\
+             User-Agent: raptorlb/1.2.0\r\n\
              Connection: close\r\n\r\n",
                 path_with_query, host
             );

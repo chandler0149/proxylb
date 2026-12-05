@@ -243,7 +243,6 @@ pub async fn route_and_connect_udp(
     ),
     anyhow::Error,
 > {
-    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     let backend_timeout = Duration::from_secs(10);
@@ -258,9 +257,6 @@ pub async fn route_and_connect_udp(
         let traffic = pool.get_traffic_counters(*index).unwrap_or_default();
 
         if info.is_direct() {
-            if let Some(ref tc) = pool.get_traffic_counters(*index) {
-                tc.pool_misses.fetch_add(1, Ordering::Relaxed);
-            }
             if let Ok(socket) = crate::udp::create_tuned_udp_socket() {
                 return Ok((crate::udp::UdpBackendSession::Direct { socket }, traffic));
             }
@@ -308,9 +304,7 @@ pub async fn route_and_connect_udp(
                                 crate::udp::UdpBackendSession::Socks5 {
                                     socket,
                                     backend_relay_addr,
-                                    _tcp: tokio::sync::Mutex::new(
-                                        crate::outbound::BackendStream::boxed(Box::pin(tcp_stream)),
-                                    ),
+                                    _tcp: parking_lot::Mutex::new(tcp_stream),
                                 },
                                 traffic,
                             ));

@@ -1,146 +1,70 @@
-//! SOCKS5 inbound listener.
+//! High-performance stack-buffered SOCKS5 inbound handler (RFC 1928 & RFC 1929).
 //!
-//! Accepts SOCKS5 CONNECT requests using the `fast-socks5` crate with
-//! command execution disabled — we intercept the target address and
-//! forward through our SOCKS5h backend pool instead of connecting directly.
+//! Parses method negotiation, optional username/password authentication, and
+//! CONNECT / UDP ASSOCIATE requests directly into stack buffers without per-connection
+//! `Vec` or `Config` heap allocations.
 
-use fast_socks5::consts;
-#[allow(deprecated)]
-use fast_socks5::server::{Config, DenyAuthentication, SimpleUserPassword, Socks5Socket};
-use fast_socks5::util::target_addr::TargetAddr as FastTargetAddr;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
-use tokio_util::sync::CancellationToken;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::BoundListener;
 use crate::backend::BackendPool;
 use crate::outbound::TargetAddr;
 use crate::relay::AsRawStreamRef;
 use crate::tls::MaybeTlsStream;
 
-/// Run the SOCKS5 inbound listener (TCP or UDS, selected by address prefix).
-pub async fn run_socks5_inbound(
-    listen_addr: String,
-    pool: BackendPool,
-    stats: Arc<crate::backend::InboundStats>,
-    local_filter_manager: Option<Arc<crate::filter::FilterManager>>,
-    tls_cfg: Option<crate::config::TlsServerConfig>,
-    username: Option<String>,
-    password: Option<String>,
-    route_idx: Option<usize>,
-    cancel: CancellationToken,
-    prebound_uds: Option<std::os::unix::net::UnixListener>,
-    udp_enabled: bool,
-) -> anyhow::Result<()> {
-    let tls_acceptor = tls_cfg
-        .as_ref()
-        .map(|c| crate::tls::create_tls_acceptor(c))
-        .transpose()?
-        .map(Arc::new);
+const SOCKS5_VERSION: u8 = 0x05;
+const AUTH_NONE: u8 = 0x00;
+const AUTH_USER_PASS: u8 = 0x02;
+const AUTH_NO_ACCEPTABLE: u8 = 0xFF;
 
-    let listener = BoundListener::bind(&listen_addr, prebound_uds).await?;
-    tracing::info!(listen = %listen_addr, "SOCKS5 inbound listener started");
+const CMD_CONNECT: u8 = 0x01;
+const CMD_UDP_ASSOCIATE: u8 = 0x03;
 
-    if let (Some(u), Some(p)) = (username, password) {
-        let mut config = Config::<DenyAuthentication>::default();
-        config.set_execute_command(false);
-        config.set_dns_resolve(false);
-        let config = config.with_authentication(SimpleUserPassword {
-            username: u.clone(),
-            password: p.clone(),
-        });
-        let arc_config = std::sync::Arc::new(config);
+const ATYP_IPV4: u8 = 0x01;
+const ATYP_DOMAIN: u8 = 0x03;
+const ATYP_IPV6: u8 = 0x04;
 
-        crate::inbound::run_accept_loop(listener, cancel, "SOCKS5", move |stream, client_id| {
-            let pool = pool.clone();
-            let stats = Arc::clone(&stats);
-            let tls_acceptor = tls_acceptor.clone();
-            let arc_config = arc_config.clone();
-            let local_filter_manager = local_filter_manager.clone();
-            async move {
-                if let Err(e) = handle_socks5_connection(
-                    stream,
-                    pool,
-                    stats,
-                    local_filter_manager.clone(),
-                    tls_acceptor.as_deref().cloned(),
-                    arc_config,
-                    route_idx,
-                    client_id.clone(),
-                    udp_enabled,
-                )
-                .await
-                {
-                    tracing::debug!(client = %client_id, error = %e, "SOCKS5 connection failed");
-                }
-            }
-        })
-        .await
-    } else {
-        let mut config = Config::<DenyAuthentication>::default();
-        config.set_execute_command(false);
-        config.set_dns_resolve(false);
-        let arc_config = std::sync::Arc::new(config);
+const REPLY_SUCCEEDED: u8 = 0x00;
+const REPLY_CONNECTION_NOT_ALLOWED: u8 = 0x02;
+const REPLY_HOST_UNREACHABLE: u8 = 0x04;
+const REPLY_COMMAND_NOT_SUPPORTED: u8 = 0x07;
 
-        crate::inbound::run_accept_loop(listener, cancel, "SOCKS5", move |stream, client_id| {
-            let pool = pool.clone();
-            let stats = Arc::clone(&stats);
-            let tls_acceptor = tls_acceptor.clone();
-            let arc_config = arc_config.clone();
-            let local_filter_manager = local_filter_manager.clone();
-            async move {
-                if let Err(e) = handle_socks5_connection(
-                    stream,
-                    pool,
-                    stats,
-                    local_filter_manager.clone(),
-                    tls_acceptor.as_deref().cloned(),
-                    arc_config,
-                    route_idx,
-                    client_id.clone(),
-                    udp_enabled,
-                )
-                .await
-                {
-                    tracing::debug!(client = %client_id, error = %e, "SOCKS5 connection failed");
-                }
-            }
-        })
-        .await
-    }
-}
-
-/// Pre-compiled SOCKS5 authentication config so we don't allocate `Config` per connection.
+/// Pre-compiled SOCKS5 authentication credentials shared across all worker threads.
 #[derive(Clone)]
-#[allow(deprecated)]
 pub enum PrebuiltSocks5Auth {
-    NoAuth(Arc<Config<DenyAuthentication>>),
-    UserPass(Arc<Config<SimpleUserPassword>>),
+    NoAuth,
+    UserPass {
+        username: Arc<[u8]>,
+        password: Arc<[u8]>,
+    },
 }
 
 impl PrebuiltSocks5Auth {
-    #[allow(deprecated)]
     pub fn new(username: Option<String>, password: Option<String>) -> Self {
         if let (Some(u), Some(p)) = (username, password) {
-            let mut config = Config::<DenyAuthentication>::default();
-            config.set_execute_command(false);
-            config.set_dns_resolve(false);
-            let config = config.with_authentication(SimpleUserPassword {
-                username: u,
-                password: p,
-            });
-            Self::UserPass(Arc::new(config))
+            Self::UserPass {
+                username: Arc::from(u.into_bytes()),
+                password: Arc::from(p.into_bytes()),
+            }
         } else {
-            let mut config = Config::<DenyAuthentication>::default();
-            config.set_execute_command(false);
-            config.set_dns_resolve(false);
-            Self::NoAuth(Arc::new(config))
+            Self::NoAuth
         }
     }
 }
 
+#[inline]
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Handle a single SOCKS5 connection with pre-built auth and TLS acceptor.
-#[allow(deprecated)]
 pub async fn serve_socks5_stream_prebuilt<S>(
     stream: S,
     pool: BackendPool,
@@ -155,120 +79,142 @@ pub async fn serve_socks5_stream_prebuilt<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + AsRawStreamRef + 'static,
 {
-    match auth {
-        PrebuiltSocks5Auth::NoAuth(cfg) => {
-            handle_socks5_connection(
-                stream,
-                pool,
-                stats,
-                local_filter_manager,
-                tls_acceptor,
-                cfg,
-                route_idx,
-                client_id,
-                udp_enabled,
-            )
-            .await
-        }
-        PrebuiltSocks5Auth::UserPass(cfg) => {
-            handle_socks5_connection(
-                stream,
-                pool,
-                stats,
-                local_filter_manager,
-                tls_acceptor,
-                cfg,
-                route_idx,
-                client_id,
-                udp_enabled,
-            )
-            .await
-        }
-    }
-}
-
-/// Handle a single SOCKS5 connection.
-#[allow(deprecated)]
-async fn handle_socks5_connection<S, A>(
-    stream: S,
-    pool: BackendPool,
-    stats: Arc<crate::backend::InboundStats>,
-    local_filter_manager: Option<Arc<crate::filter::FilterManager>>,
-    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
-    config: Arc<Config<A>>,
-    route_idx: Option<usize>,
-    client_id: crate::stats::ClientId,
-    udp_enabled: bool,
-) -> anyhow::Result<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + AsRawStreamRef + 'static,
-    A: fast_socks5::server::Authentication + Send + Sync + 'static,
-{
-    // Apply TLS if configured.
-    let stream = if let Some(ref acceptor) = tls_acceptor {
+    let mut client_stream = if let Some(ref acceptor) = tls_acceptor {
         let tls_stream = acceptor.accept(stream).await?;
         MaybeTlsStream::Tls(tls_stream)
     } else {
         MaybeTlsStream::Plain(stream)
     };
 
-    let socks5_socket = Socks5Socket::new(stream, config);
-    handle_socks5_handshake(
-        socks5_socket,
-        pool,
-        stats,
-        local_filter_manager,
-        route_idx,
-        client_id,
-        udp_enabled,
-    )
-    .await
-}
+    // 1. Greeting: [VER, NMETHODS, METHODS...]
+    let mut greet_hdr = [0u8; 2];
+    client_stream.read_exact(&mut greet_hdr).await?;
+    if greet_hdr[0] != SOCKS5_VERSION {
+        anyhow::bail!("unsupported SOCKS version: {:#x}", greet_hdr[0]);
+    }
+    let nmethods = greet_hdr[1] as usize;
+    let mut methods = [0u8; 255];
+    if nmethods > 0 {
+        client_stream.read_exact(&mut methods[..nmethods]).await?;
+    }
 
-#[allow(deprecated)]
-async fn handle_socks5_handshake<S, A>(
-    socks5_socket: Socks5Socket<S, A>,
-    pool: BackendPool,
-    stats: Arc<crate::backend::InboundStats>,
-    local_filter_manager: Option<Arc<crate::filter::FilterManager>>,
-    route_idx: Option<usize>,
-    client_id: crate::stats::ClientId,
-    udp_enabled: bool,
-) -> anyhow::Result<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + AsRawStreamRef + 'static,
-    A: fast_socks5::server::Authentication + Send + Sync + 'static,
-{
-    // Perform the SOCKS5 handshake (auth + read command), but don't connect.
-    let socks5_socket = socks5_socket
-        .upgrade_to_socks5()
-        .await
-        .map_err(|e| anyhow::anyhow!("SOCKS5 handshake error: {}", e))?;
+    match &auth {
+        PrebuiltSocks5Auth::NoAuth => {
+            if !methods[..nmethods].contains(&AUTH_NONE) {
+                let _ = client_stream
+                    .write_all(&[SOCKS5_VERSION, AUTH_NO_ACCEPTABLE])
+                    .await;
+                anyhow::bail!("client did not offer SOCKS5 no-auth method");
+            }
+            client_stream
+                .write_all(&[SOCKS5_VERSION, AUTH_NONE])
+                .await?;
+        }
+        PrebuiltSocks5Auth::UserPass { username, password } => {
+            if !methods[..nmethods].contains(&AUTH_USER_PASS) {
+                let _ = client_stream
+                    .write_all(&[SOCKS5_VERSION, AUTH_NO_ACCEPTABLE])
+                    .await;
+                anyhow::bail!("client did not offer SOCKS5 username/password auth");
+            }
+            client_stream
+                .write_all(&[SOCKS5_VERSION, AUTH_USER_PASS])
+                .await?;
 
-    // Check command
-    if let Some(fast_socks5::Socks5Command::UDPAssociate) = socks5_socket.cmd() {
-        if !udp_enabled {
-            let mut client_stream = socks5_socket.into_inner();
-            let reply = build_socks5_reply(consts::SOCKS5_REPLY_COMMAND_NOT_SUPPORTED);
+            // RFC 1929 sub-negotiation: [VER=0x01, ULEN, UNAME..., PLEN, PASSWD...]
+            let mut sub_hdr = [0u8; 2];
+            client_stream.read_exact(&mut sub_hdr).await?;
+            if sub_hdr[0] != 0x01 {
+                anyhow::bail!("invalid SOCKS5 auth version: {:#x}", sub_hdr[0]);
+            }
+            let ulen = sub_hdr[1] as usize;
+            let mut ubuf = [0u8; 255];
+            if ulen > 0 {
+                client_stream.read_exact(&mut ubuf[..ulen]).await?;
+            }
+            let mut plen_buf = [0u8; 1];
+            client_stream.read_exact(&mut plen_buf).await?;
+            let plen = plen_buf[0] as usize;
+            let mut pbuf = [0u8; 255];
+            if plen > 0 {
+                client_stream.read_exact(&mut pbuf[..plen]).await?;
+            }
+
+            if !ct_eq(&ubuf[..ulen], username) || !ct_eq(&pbuf[..plen], password) {
+                let _ = client_stream.write_all(&[0x01, 0x01]).await;
+                anyhow::bail!("SOCKS5 username/password authentication failed");
+            }
+            client_stream.write_all(&[0x01, 0x00]).await?;
+        }
+    }
+
+    // 2. Request header: [VER=0x05, CMD, RSV, ATYP, DST.ADDR..., DST.PORT]
+    let mut req_hdr = [0u8; 4];
+    client_stream.read_exact(&mut req_hdr).await?;
+    if req_hdr[0] != SOCKS5_VERSION {
+        anyhow::bail!("invalid SOCKS5 request version: {:#x}", req_hdr[0]);
+    }
+    let cmd = req_hdr[1];
+    let atyp = req_hdr[3];
+
+    let target = match atyp {
+        ATYP_IPV4 => {
+            let mut buf = [0u8; 6];
+            client_stream.read_exact(&mut buf).await?;
+            let ip = std::net::Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
+            let port = u16::from_be_bytes([buf[4], buf[5]]);
+            TargetAddr::Ip(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                ip, port,
+            )))
+        }
+        ATYP_IPV6 => {
+            let mut buf = [0u8; 18];
+            client_stream.read_exact(&mut buf).await?;
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[..16]);
+            let ip = std::net::Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([buf[16], buf[17]]);
+            TargetAddr::Ip(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                ip, port, 0, 0,
+            )))
+        }
+        ATYP_DOMAIN => {
+            let mut len_buf = [0u8; 1];
+            client_stream.read_exact(&mut len_buf).await?;
+            let dlen = len_buf[0] as usize;
+            let mut dbuf = [0u8; 257];
+            client_stream.read_exact(&mut dbuf[..dlen + 2]).await?;
+            let host = match std::str::from_utf8(&dbuf[..dlen]) {
+                Ok(s) => s.to_owned(),
+                Err(_) => String::from_utf8_lossy(&dbuf[..dlen]).into_owned(),
+            };
+            let port = u16::from_be_bytes([dbuf[dlen], dbuf[dlen + 1]]);
+            TargetAddr::Domain(host, port)
+        }
+        other => {
+            let reply = build_socks5_reply(0x08); // Address type not supported
+            let _ = client_stream.write_all(&reply).await;
+            anyhow::bail!("unsupported SOCKS5 ATYP: {:#x}", other);
+        }
+    };
+
+    match cmd {
+        CMD_UDP_ASSOCIATE => {
+            if !udp_enabled {
+                let reply = build_socks5_reply(REPLY_COMMAND_NOT_SUPPORTED);
+                let _ = client_stream.write_all(&reply).await;
+                return Ok(());
+            }
+            return handle_udp_associate(client_stream, pool, route_idx).await;
+        }
+        CMD_CONNECT => {}
+        other => {
+            tracing::debug!(cmd = other, "unsupported SOCKS5 command");
+            let reply = build_socks5_reply(REPLY_COMMAND_NOT_SUPPORTED);
             let _ = client_stream.write_all(&reply).await;
             return Ok(());
         }
-        return handle_udp_associate(socks5_socket.into_inner(), pool, route_idx).await;
-    } else if let Some(fast_socks5::Socks5Command::TCPConnect) = socks5_socket.cmd() {
-        // TCP connect, continue
-    } else {
-        tracing::debug!("unsupported SOCKS5 command: {:?}", socks5_socket.cmd());
-        return Ok(());
     }
-
-    // Extract target address.
-    let target = match socks5_socket.target_addr() {
-        Some(addr) => convert_target_addr(addr),
-        None => {
-            tracing::debug!("SOCKS5 request missing target address");
-            return Ok(());
-        }
-    };
 
     tracing::debug!(target = %target, "SOCKS5 CONNECT request");
 
@@ -280,29 +226,23 @@ where
 
     if is_blocked {
         tracing::debug!(target = %target, "SOCKS5 connection blocked by filter");
-        let mut client_stream = socks5_socket.into_inner();
-        let reply = build_socks5_reply(consts::SOCKS5_REPLY_CONNECTION_NOT_ALLOWED);
+        let reply = build_socks5_reply(REPLY_CONNECTION_NOT_ALLOWED);
         let _ = client_stream.write_all(&reply).await;
         return Ok(());
     }
 
-    // Get the raw stream back from the socks5 socket.
-    let mut client_stream = socks5_socket.into_inner();
-
-    // Try backends in order with fallback.
     let (backend_stream, chosen_traffic) =
         match crate::router::route_and_connect(&pool, &target, route_idx).await {
             Ok((s, t)) => (s, t),
             Err(e) => {
                 tracing::warn!(target = %target, error = %e, "all backends failed");
-                let reply = build_socks5_reply(consts::SOCKS5_REPLY_HOST_UNREACHABLE);
+                let reply = build_socks5_reply(REPLY_HOST_UNREACHABLE);
                 let _ = client_stream.write_all(&reply).await;
                 return Ok(());
             }
         };
 
-    // Send SOCKS5 success reply to the client.
-    let reply = build_socks5_reply(consts::SOCKS5_REPLY_SUCCEEDED);
+    let reply = build_socks5_reply(REPLY_SUCCEEDED);
     client_stream.write_all(&reply).await?;
 
     crate::inbound::relay_and_track(
@@ -319,23 +259,20 @@ where
 }
 
 /// Build a minimal SOCKS5 reply: VER=5, REP, RSV=0, ATYP=IPv4, BND.ADDR=0.0.0.0, BND.PORT=0
+#[inline]
 fn build_socks5_reply(reply_code: u8) -> [u8; 10] {
     [
-        0x05,       // VER
-        reply_code, // REP
-        0x00,       // RSV
-        0x01,       // ATYP = IPv4
-        0, 0, 0, 0, // BND.ADDR = 0.0.0.0
-        0, 0, // BND.PORT = 0
+        SOCKS5_VERSION,
+        reply_code,
+        0x00,
+        ATYP_IPV4,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
     ]
-}
-
-/// Convert fast-socks5 target address to our TargetAddr.
-fn convert_target_addr(addr: &FastTargetAddr) -> TargetAddr {
-    match addr {
-        FastTargetAddr::Ip(socket_addr) => TargetAddr::Ip(*socket_addr),
-        FastTargetAddr::Domain(host, port) => TargetAddr::Domain(host.clone(), *port),
-    }
 }
 
 pub fn parse_target_addr_from_buf(buf: &[u8]) -> std::io::Result<(TargetAddr, usize)> {
@@ -346,27 +283,23 @@ pub fn parse_target_addr_from_buf(buf: &[u8]) -> std::io::Result<(TargetAddr, us
         ));
     }
     match buf[0] {
-        0x01 => {
-            // IPv4
+        ATYP_IPV4 => {
             if buf.len() < 7 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "incomplete IPv4 address",
                 ));
             }
-            let mut ip = [0u8; 4];
-            ip.copy_from_slice(&buf[1..5]);
+            let ip = std::net::Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]);
             let port = u16::from_be_bytes([buf[5], buf[6]]);
             Ok((
-                TargetAddr::Ip(std::net::SocketAddr::new(
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::from(ip)),
-                    port,
-                )),
+                TargetAddr::Ip(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                    ip, port,
+                ))),
                 7,
             ))
         }
-        0x04 => {
-            // IPv6
+        ATYP_IPV6 => {
             if buf.len() < 19 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -377,15 +310,16 @@ pub fn parse_target_addr_from_buf(buf: &[u8]) -> std::io::Result<(TargetAddr, us
             ip.copy_from_slice(&buf[1..17]);
             let port = u16::from_be_bytes([buf[17], buf[18]]);
             Ok((
-                TargetAddr::Ip(std::net::SocketAddr::new(
-                    std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip)),
+                TargetAddr::Ip(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                    std::net::Ipv6Addr::from(ip),
                     port,
-                )),
+                    0,
+                    0,
+                ))),
                 19,
             ))
         }
-        0x03 => {
-            // Domain
+        ATYP_DOMAIN => {
             if buf.len() < 2 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -399,7 +333,10 @@ pub fn parse_target_addr_from_buf(buf: &[u8]) -> std::io::Result<(TargetAddr, us
                     "incomplete domain or port",
                 ));
             }
-            let host = String::from_utf8_lossy(&buf[2..2 + len]).to_string();
+            let host = match std::str::from_utf8(&buf[2..2 + len]) {
+                Ok(s) => s.to_owned(),
+                Err(_) => String::from_utf8_lossy(&buf[2..2 + len]).into_owned(),
+            };
             let port = u16::from_be_bytes([buf[2 + len], buf[2 + len + 1]]);
             Ok((TargetAddr::Domain(host, port), 2 + len + 2))
         }
@@ -419,18 +356,17 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     use dashmap::DashMap;
-    use std::sync::Arc;
 
     let inbound_udp = Arc::new(crate::udp::create_tuned_udp_socket()?);
     let local_addr = inbound_udp.local_addr()?;
 
-    let mut reply = vec![consts::SOCKS5_VERSION, consts::SOCKS5_REPLY_SUCCEEDED, 0x00];
-    let mut addr_buf = [0u8; 259];
+    let mut reply_buf = [0u8; 32];
+    reply_buf[0] = SOCKS5_VERSION;
+    reply_buf[1] = REPLY_SUCCEEDED;
+    reply_buf[2] = 0x00;
     let target = TargetAddr::Ip(local_addr);
-    if let Ok(len) = crate::outbound::socks5::write_target_addr_to_buf(&target, &mut addr_buf) {
-        reply.extend_from_slice(&addr_buf[..len]);
-    }
-    client_stream.write_all(&reply).await?;
+    let addr_len = crate::outbound::socks5::write_target_addr_to_buf(&target, &mut reply_buf[3..])?;
+    client_stream.write_all(&reply_buf[..3 + addr_len]).await?;
 
     let backend_map: Arc<DashMap<TargetAddr, Arc<crate::udp::UdpBackendSession>>> =
         Arc::new(DashMap::new());
@@ -438,7 +374,6 @@ where
     let tcp_abort_clone = tcp_abort.clone();
 
     tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
         let mut buf = [0u8; 1];
         let _ = client_stream.read(&mut buf).await;
         tcp_abort_clone.notify_waiters();
@@ -462,7 +397,7 @@ where
                     Err(_) => continue,
                 };
 
-                let payload = &buf[3+header_len..len];
+                let payload = &buf[3 + header_len..len];
 
                 let session = if let Some(session) = backend_map.get(&target) {
                     session.clone()
@@ -476,17 +411,22 @@ where
                             let inbound_clone = inbound_udp.clone();
                             let target_clone = target.clone();
                             tokio::spawn(async move {
-                                let mut back_buf = vec![0u8; 65536];
+                                // Pre-write the SOCKS5 UDP reply header once at the front of `back_buf`
+                                // so each received datagram is forwarded with zero per-packet allocations/copies!
+                                let mut back_buf = vec![0u8; 65536 + 262];
+                                let hdr_len = match crate::outbound::socks5::write_target_addr_to_buf(
+                                    &target_clone,
+                                    &mut back_buf[3..262],
+                                ) {
+                                    Ok(n) => 3 + n,
+                                    Err(_) => return,
+                                };
                                 loop {
-                                    match session_clone.recv_from(&mut back_buf).await {
+                                    match session_clone.recv_from(&mut back_buf[hdr_len..hdr_len + 65536]).await {
                                         Ok((n, _)) => {
-                                            let mut packet = vec![0u8; 3];
-                                            let mut addr_buf = [0u8; 259];
-                                            if let Ok(addr_len) = crate::outbound::socks5::write_target_addr_to_buf(&target_clone, &mut addr_buf) {
-                                                packet.extend_from_slice(&addr_buf[..addr_len]);
-                                                packet.extend_from_slice(&back_buf[..n]);
-                                                let _ = inbound_clone.send_to(&packet, client_addr).await;
-                                            }
+                                            let _ = inbound_clone
+                                                .send_to(&back_buf[..hdr_len + n], client_addr)
+                                                .await;
                                         }
                                         Err(_) => break,
                                     }
@@ -507,4 +447,184 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_target_addr_from_buf_variants() {
+        // IPv4 1.2.3.4:8080
+        let v4 = [0x01, 1, 2, 3, 4, 0x1F, 0x90, 0xAA];
+        let (addr, consumed) = parse_target_addr_from_buf(&v4).unwrap();
+        assert_eq!(consumed, 7);
+        assert_eq!(addr, TargetAddr::Ip("1.2.3.4:8080".parse().unwrap()));
+
+        // Domain example.com:443
+        let mut dom = vec![0x03, 11];
+        dom.extend_from_slice(b"example.com");
+        dom.extend_from_slice(&443u16.to_be_bytes());
+        let (addr, consumed) = parse_target_addr_from_buf(&dom).unwrap();
+        assert_eq!(consumed, 15);
+        assert_eq!(addr, TargetAddr::Domain("example.com".to_string(), 443));
+    }
+
+    #[tokio::test]
+    async fn test_socks5_rfc1929_auth_and_connect_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        // 1. Upstream echo target
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo_listener.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        // 2. BackendPool with a direct healthy backend
+        let direct_cfg = crate::config::BackendConfig {
+            unhealthy_threshold: 1,
+            recover_threshold: 1,
+            hooks: vec![],
+            tcp: None,
+            network: None,
+            backend_type: "direct".to_string(),
+            address: None,
+            username: None,
+            password: None,
+            name: Some("direct-test".to_string()),
+            pool_size: 0,
+            bind_interface: None,
+            tls: None,
+            enabled: Some(true),
+            force_healthy: true,
+        };
+        let (_tx, rx) = tokio::sync::watch::channel(0u64);
+        let pool = BackendPool::new(
+            &[direct_cfg],
+            &[],
+            None,
+            None,
+            rx,
+            &crate::config::FilterConfig::default(),
+            tokio::runtime::Handle::current(),
+            std::collections::HashSet::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        pool.recalculate_candidates().await;
+
+        let stats = pool.register_inbound(
+            "socks5-test".to_string(),
+            "127.0.0.1:0".to_string(),
+            "socks5".to_string(),
+        );
+        let auth = PrebuiltSocks5Auth::UserPass {
+            username: Arc::from(&b"alice"[..]),
+            password: Arc::from(&b"s3cr3t"[..]),
+        };
+
+        // 3. Test invalid password rejection first
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let pool_c = pool.clone();
+        let stats_c = stats.clone();
+        let auth_c = auth.clone();
+        tokio::spawn(async move {
+            let (srv, peer) = proxy_listener.accept().await.unwrap();
+            let _ = serve_socks5_stream_prebuilt(
+                srv,
+                pool_c,
+                stats_c,
+                None,
+                None,
+                auth_c,
+                None,
+                crate::stats::ClientId::Ip(peer.ip()),
+                false,
+            )
+            .await;
+        });
+
+        let mut bad_client = TcpStream::connect(proxy_addr).await.unwrap();
+        bad_client.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        let mut sel = [0u8; 2];
+        bad_client.read_exact(&mut sel).await.unwrap();
+        assert_eq!(sel, [0x05, 0x02]);
+        // Wrong password
+        bad_client
+            .write_all(&[0x01, 5, b'a', b'l', b'i', b'c', b'e', 3, b'b', b'a', b'd'])
+            .await
+            .unwrap();
+        let mut auth_resp = [0u8; 2];
+        bad_client.read_exact(&mut auth_resp).await.unwrap();
+        assert_eq!(auth_resp, [0x01, 0x01]);
+
+        // 4. Test valid UserPass + CONNECT + payload relay
+        let proxy_listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr2 = proxy_listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (srv, peer) = proxy_listener2.accept().await.unwrap();
+            serve_socks5_stream_prebuilt(
+                srv,
+                pool,
+                stats,
+                None,
+                None,
+                auth,
+                None,
+                crate::stats::ClientId::Ip(peer.ip()),
+                false,
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut client = TcpStream::connect(proxy_addr2).await.unwrap();
+        client.write_all(&[0x05, 0x02, 0x00, 0x02]).await.unwrap();
+        client.read_exact(&mut sel).await.unwrap();
+        assert_eq!(sel, [0x05, 0x02]);
+        client
+            .write_all(b"\x01\x05alice\x06s3cr3t")
+            .await
+            .unwrap();
+        client.read_exact(&mut auth_resp).await.unwrap();
+        assert_eq!(auth_resp, [0x01, 0x00]);
+
+        // Send CONNECT to echo_addr (IPv4)
+        let ip_octets = match echo_addr.ip() {
+            std::net::IpAddr::V4(v4) => v4.octets(),
+            _ => unreachable!(),
+        };
+        let port_be = echo_addr.port().to_be_bytes();
+        let req = [
+            0x05,
+            0x01,
+            0x00,
+            0x01,
+            ip_octets[0],
+            ip_octets[1],
+            ip_octets[2],
+            ip_octets[3],
+            port_be[0],
+            port_be[1],
+        ];
+        client.write_all(&req).await.unwrap();
+        let mut rep = [0u8; 10];
+        client.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[0], 0x05);
+        assert_eq!(rep[1], 0x00);
+
+        client.write_all(b"ping-raptorlb").await.unwrap();
+        let mut echoed = [0u8; 13];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping-raptorlb");
+    }
 }

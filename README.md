@@ -1,4 +1,4 @@
-# ProxyLB
+# RaptorLB
 
 [English](README_en.md) | [简体中文](README.md)
 
@@ -27,7 +27,7 @@
 - **全局兜底:** 未明确指定路由的入站会默认使用全局的 `failover_order` 进行流量转发。内部策略组的调度策略会被完整保留（例如 `failover_order` 中引用的 WRR 组仍会按权重分配）。
 
 ### 运维控制
-- **Subcommand CLI:** 提供标准的子命令接口（如 `proxylb run -c config.yaml`）。
+- **Subcommand CLI:** 提供标准的子命令接口（如 `raptorlb run -c config.yaml`）。
 - **零停机热重载:** 发送 `SIGHUP` 信号在不中断活动会话的情况下重载配置。
 - **网络状态感知:** 检测到链路或网关变更时自动触发重新探测。
 - **内置 Web 仪表盘:** 零依赖的 React Web UI，直接编译打包进二进制文件中。支持 10 秒实时流量波形图、客户端追踪和后端延迟可视化。查阅 [RESTful API 接口文档](./restapi.md)。
@@ -38,9 +38,9 @@
 
 ## ⚡ 性能
 
-👉 深入了解：[ProxyLB Worker 核心逻辑性能分析](performance.md)
+👉 深入了解：[RaptorLB Worker 核心逻辑性能分析](performance.md)
 
-ProxyLB 为最大吞吐量和极低延迟而生：
+RaptorLB 为最大吞吐量和极低延迟而生：
 
 - **零拷贝中继:** 在 Linux 上对未加密的中继使用 `splice(2)` 绕过用户空间。加密中继使用优化的缓冲区操作。
 - **预热连接池:** 提前在后台完成出站握手，极大地降低热路径延迟。
@@ -67,11 +67,11 @@ ProxyLB 为最大吞吐量和极低延迟而生：
 
 ### 场景 1: 代理网关
 
-将 ProxyLB 作为统一的 SOCKS5/Shadowsocks 入口，前置于 `sing-box`、`hysteria` 或 `mihomo` 等本地代理客户端。
+将 RaptorLB 作为统一的 SOCKS5/Shadowsocks 入口，前置于 `sing-box`、`hysteria` 或 `mihomo` 等本地代理客户端。
 
 **部署方式:**
-- **分布式部署:** 将 ProxyLB 部署在公有云，通过 WireGuard 将流量路由到家里运行着 `sing-box` / `hysteria` 的机器。连接池能够掩盖到家宽的握手延迟。
-- **本地部署 (UDS):** 在同一台路由器上运行 ProxyLB 和 `sing-box`。它们之间通过 Unix 域套接字 (UDS) 通信，绕过网络协议栈以提升性能。可通过 `frp` 将 ProxyLB 的 UDS 入站暴露到公网，内网设备则直接连接其 SOCKS5 端口。
+- **分布式部署:** 将 RaptorLB 部署在公有云，通过 WireGuard 将流量路由到家里运行着 `sing-box` / `hysteria` 的机器。连接池能够掩盖到家宽的握手延迟。
+- **本地部署 (UDS):** 在同一台路由器上运行 RaptorLB 和 `sing-box`。它们之间通过 Unix 域套接字 (UDS) 通信，绕过网络协议栈以提升性能。可通过 `frp` 将 RaptorLB 的 UDS 入站暴露到公网，内网设备则直接连接其 SOCKS5 端口。
 
 *(注：原版 `sing-box` 和 `hysteria` 暂不支持 UDS，可使用添加了 UDS 支持的分支: [sing-box](https://github.com/chandler0149/sing-box) 和 [hysteria](https://github.com/chandler0149/hysteria))。*
 
@@ -80,7 +80,7 @@ ProxyLB 为最大吞吐量和极低延迟而生：
 将不同的入站协议路由到指定的后端策略组。
 
 ```text
-    [ Inbounds ]                                   [ ProxyLB Routing ]                          [ Backends ]
+    [ Inbounds ]                                   [ RaptorLB Routing ]                          [ Backends ]
 
                   |                                                                             +----------+
     Shadowsocks   |                                   +------------------+                      |          |
@@ -91,7 +91,7 @@ ProxyLB 为最大吞吐量和极低延迟而生：
                   |         +---+-----+         |                                               +----------+
     SOCKS5        |         |         |         |     +------------------+                      |          |
     (no route)    +-------->|         |---------+---->| Global Fallback  |--------------------->| hysteria |-->
---------------------------->| ProxyLB |         |     | (failover)       |                      |          |
+--------------------------->| RaptorLB |         |     | (failover)       |                      |          |
                   +-------->|         |---------+     +------------------+                      +----------+
                   |         |         |         |              ^
     HTTP          |         +---+-----+         |              |
@@ -112,14 +112,15 @@ ProxyLB 为最大吞吐量和极低延迟而生：
 frpc:
   - name: "frps-hk"
     endpoint: "frps-hk.example.com:7000"
-    user: "proxylb-hk"          # 可选：frpc 用户名（用于 Login 及代理名前缀 "<user>.<name>"）
+    user: "raptorlb-hk"          # 可选：frpc 用户名（用于 Login 及代理名前缀 "<user>.<name>"）
     key: "my-frps-auth-token"
     pool_count: 5
     tcp_mux: true
     tls: false
+    hooks: ["tg_bot"]           # 可选：在 FRPC 登录成功或断开连接时触发钩子
   - name: "frps-us"
     endpoint: "frps-us.example.com:7000"
-    user: "proxylb-us"
+    user: "raptorlb-us"
     key: "another-frps-token"
     pool_count: 8
     tcp_mux: true
@@ -215,7 +216,7 @@ advanced:
 hooks:
   - name: "tg_bot"
     type: script
-    script_path: "/var/lib/proxylb/tg_bot.sh"
+    script_path: "/var/lib/raptorlb/tg_bot.sh"
 
 # 您可以将钩子绑定到特定的后端:
 # backends:
@@ -225,6 +226,11 @@ hooks:
 # 或者绑定到整个组:
 # groups:
 #   - name: "region-us"
+#     hooks: ["tg_bot"]
+#
+# 或者绑定到 FRPC 远程服务器（登录成功 / 断开连接通知）:
+# frpc:
+#   - name: "frps-hk"
 #     hooks: ["tg_bot"]
 ```
 
@@ -237,10 +243,10 @@ hooks:
 cargo build --release
 
 # 运行
-./target/release/proxylb run -c config.yaml
+./target/release/raptorlb run -c config.yaml
 
 # 热重载（不中断现有连接）
-kill -SIGHUP $(pgrep proxylb)
+kill -SIGHUP $(pgrep raptorlb)
 
 # 运行基准测试
 make bench
@@ -251,8 +257,8 @@ make bench
 ## 🐳 Docker
 
 ```bash
-docker build -t proxylb .
-docker run -v $(pwd)/config.yaml:/config.yaml proxylb
+docker build -t raptorlb .
+docker run -v $(pwd)/config.yaml:/config.yaml raptorlb
 ```
 
 ---

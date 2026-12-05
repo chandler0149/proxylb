@@ -7,7 +7,12 @@
 pub mod health_status;
 pub mod info;
 pub mod pool;
+pub mod refill;
+pub mod snapshot;
 pub mod stats;
+
 pub use info::*;
 pub use pool::*;
+pub use refill::run_candidate_selector;
+pub use snapshot::{BackendStatusView, TreeItem};
 pub use stats::*;

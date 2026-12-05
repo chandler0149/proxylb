@@ -1,6 +1,6 @@
 //! SOCKS5 Connections-Per-Second benchmarker.
 //!
-//! Measures how many SOCKS5 CONNECT round-trips per second ProxyLB can handle.
+//! Measures how many SOCKS5 CONNECT round-trips per second RaptorLB can handle.
 //!
 //! On macOS the default ephemeral port range (~16 k ports) combined with
 //! TIME_WAIT (~60 s) causes EADDRNOTAVAIL under sustained high-CPS load.
@@ -29,7 +29,7 @@ struct Args {
     proxy_port: u16,
 
     /// Optional: connect to the proxy via a Unix-domain socket path
-    /// (e.g. /tmp/proxylb_bench.sock). Avoids TCP port exhaustion on macOS.
+    /// (e.g. /tmp/raptorlb_bench.sock). Avoids TCP port exhaustion on macOS.
     #[arg(long)]
     proxy_uds: Option<String>,
 

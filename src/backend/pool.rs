@@ -6,12 +6,11 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use chrono::Utc;
-use serde::Serialize;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
@@ -20,12 +19,13 @@ use crate::outbound::BackendStream;
 use crate::scheduler::*;
 use std::collections::HashMap;
 
+use super::refill::refill_pool_task;
 use crate::backend::{health_status::*, info::*, stats::*};
 
-struct BackendPoolInner {
-    entries: Vec<BackendEntry>,
-    groups: Vec<Group>,
-    failover_order: Vec<Target>,
+pub(super) struct BackendPoolInner {
+    pub(super) entries: Vec<BackendEntry>,
+    pub(super) groups: Vec<Group>,
+    pub(super) failover_order: Vec<Target>,
 }
 
 /// A single backend entry: info + status + traffic counters.
@@ -40,46 +40,6 @@ pub struct BackendEntry {
     /// Cancels this entry's `refill_pool_task` when the backend is removed.
     pub cancel: CancellationToken,
     pub rt_chg_signal: tokio::sync::watch::Receiver<u64>,
-}
-
-/// Serializable backend status for the web API.
-#[derive(Debug, Clone, Serialize)]
-pub struct BackendStatusView {
-    pub name: String,
-    pub address: String,
-    pub healthy: bool,
-    pub enabled: bool,
-    pub last_latency_ms: Option<u64>,
-    pub handshake_latency_ms: Option<u64>,
-    pub consecutive_failures: u32,
-    pub consecutive_successes: u32,
-    pub history: Vec<HealthCheckResult>,
-    // Traffic stats
-    pub bytes_up: u64,
-    pub bytes_down: u64,
-    pub active_connections: i64,
-    pub total_connections: u64,
-    // Connection pool stats
-    pub pool_hits: u64,
-    pub pool_misses: u64,
-    pub pool_stale: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
-}
-
-/// Serializable tree node representing routing topology.
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type")]
-pub enum TreeItem {
-    #[serde(rename = "backend")]
-    Backend { status: BackendStatusView },
-    #[serde(rename = "group")]
-    Group {
-        name: String,
-        enabled: bool,
-        strategy: String,
-        members: Vec<TreeItem>,
-    },
 }
 
 /// Result of a single pool acquisition attempt.
@@ -110,7 +70,7 @@ pub struct BackendHotPath {
 
 #[derive(Clone)]
 pub struct BackendPool {
-    inner: Arc<RwLock<BackendPoolInner>>,
+    pub(super) inner: Arc<RwLock<BackendPoolInner>>,
     cached: Arc<ArcSwap<CachedCandidates>>,
     route_map: Arc<HashMap<String, usize>>,
     route_caches: Arc<ArcSwap<Vec<Arc<CachedCandidates>>>>,
@@ -306,7 +266,7 @@ impl BackendPool {
             name,
             listen,
             inbound_type,
-            forwards: parking_lot::Mutex::new(Vec::new()),
+            forwards: arc_swap::ArcSwap::from_pointee(Vec::new()),
             total_connections: AtomicU64::new(0),
             active_connections: AtomicI64::new(0),
             tx_bytes: AtomicU64::new(0),
@@ -320,74 +280,8 @@ impl BackendPool {
     pub fn set_inbound_forwards(&self, listen: &str, forwards: Vec<InboundForwardView>) {
         let stats_list = self.inbound_stats.lock();
         if let Some(existing) = stats_list.iter().find(|s| s.listen == listen) {
-            *existing.forwards.lock() = forwards;
+            existing.forwards.store(Arc::new(forwards));
         }
-    }
-
-    /// Retrieve a snapshot of the frpc server and proxy statuses.
-    pub fn get_frpc_status(&self) -> Vec<FrpcServerStatusView> {
-        let guard = self.frpc_status.lock();
-        guard
-            .iter()
-            .map(|s| {
-                let mut v = s.clone();
-                v.pool_hits = s.runtime_counters.pool_hits.load(Ordering::Relaxed);
-                v.pool_misses = s.runtime_counters.pool_misses.load(Ordering::Relaxed);
-                v.active_work_conns = s.runtime_counters.active_work_conns.load(Ordering::Relaxed);
-                v.total_work_conns = s.runtime_counters.total_work_conns.load(Ordering::Relaxed);
-                v
-            })
-            .collect()
-    }
-
-    pub async fn get_groups_snapshot(
-        &self,
-    ) -> std::collections::HashMap<String, (bool, Vec<String>)> {
-        let guard = self.inner.read().await;
-        let mut snapshot = std::collections::HashMap::with_capacity(guard.groups.len());
-        for group in &guard.groups {
-            let mut total_members = 0;
-            let mut unhealthy_members = 0;
-            let backend_indices = group.flatten_backend_indices(&guard.groups);
-
-            for idx in backend_indices {
-                if let Some(entry) = guard.entries.get(idx) {
-                    total_members += 1;
-                    if !entry.status.lock().healthy {
-                        unhealthy_members += 1;
-                    }
-                }
-            }
-
-            let is_healthy = if total_members == 0 {
-                true
-            } else {
-                let unhealthy_ratio = unhealthy_members as f32 / total_members as f32;
-                // If the fraction of unhealthy members is LESS than the threshold, the group is still healthy.
-                // e.g. If threshold is 1.0 (100%), the group is healthy as long as unhealthy_ratio < 1.0.
-                unhealthy_ratio < group.unhealthy_ratio
-            };
-            snapshot.insert(group.name.clone(), (is_healthy, group.hooks.clone()));
-        }
-        snapshot
-    }
-
-    /// Retrieve a snapshot of the stats for all registered inbounds.
-    pub fn get_inbound_stats(&self) -> Vec<InboundStatsView> {
-        let stats_list = self.inbound_stats.lock();
-        stats_list
-            .iter()
-            .map(|s| InboundStatsView {
-                name: s.name.clone(),
-                listen: s.listen.clone(),
-                inbound_type: s.inbound_type.clone(),
-                forwards: s.forwards.lock().clone(),
-                total_connections: s.total_connections.load(Ordering::Relaxed),
-                active_connections: s.active_connections.load(Ordering::Relaxed),
-                tx_bytes: s.tx_bytes.load(Ordering::Relaxed),
-                rx_bytes: s.rx_bytes.load(Ordering::Relaxed),
-            })
-            .collect()
     }
 
     /// Hot-reload the backend list from new configs.
@@ -856,149 +750,6 @@ impl BackendPool {
         }
         self.route_caches.store(Arc::new(new_route_caches));
     }
-
-    /// Get status views for the web dashboard.
-    pub async fn status_views(&self) -> Vec<BackendStatusView> {
-        let guard = self.inner.read().await;
-        let mut views = Vec::with_capacity(guard.entries.len());
-        for (i, e) in guard.entries.iter().enumerate() {
-            // Find the most immediate group containing this backend
-            let group_name = guard
-                .groups
-                .iter()
-                .find(|g| {
-                    g.members
-                        .iter()
-                        .any(|m| matches!(m, GroupMember::Backend(idx, _) if *idx == i))
-                })
-                .map(|g| g.name.clone());
-
-            let status = e.status.lock();
-            let handshake_latency_ms = status.last_handshake_latency.map(|d| d.as_millis() as u64);
-
-            views.push(BackendStatusView {
-                name: e.info.name.clone(),
-                address: e.info.endpoint.display(),
-                healthy: status.healthy,
-                enabled: status.enabled,
-                last_latency_ms: status.last_latency.map(|d| d.as_millis() as u64),
-                consecutive_failures: status.consecutive_failures,
-                consecutive_successes: status.consecutive_successes,
-                history: status.history.iter().cloned().collect(),
-                bytes_up: e.traffic.bytes_up.load(Ordering::Relaxed),
-                bytes_down: e.traffic.bytes_down.load(Ordering::Relaxed),
-                active_connections: e.traffic.active_connections.load(Ordering::Relaxed),
-                total_connections: e.traffic.total_connections.load(Ordering::Relaxed),
-                pool_hits: e.traffic.pool_hits.load(Ordering::Relaxed),
-                pool_misses: e.traffic.pool_misses.load(Ordering::Relaxed),
-                pool_stale: e.traffic.pool_stale.load(Ordering::Relaxed),
-                handshake_latency_ms,
-                group: group_name,
-            });
-        }
-        views
-    }
-
-    /// Get hierarchical status tree of backends for the web dashboard.
-    pub async fn status_tree(&self) -> Vec<TreeItem> {
-        let guard = self.inner.read().await;
-        let mut tree = Vec::with_capacity(guard.failover_order.len());
-
-        let mut views = Vec::with_capacity(guard.entries.len());
-        for (i, e) in guard.entries.iter().enumerate() {
-            let group_name = guard
-                .groups
-                .iter()
-                .find(|g| {
-                    g.members
-                        .iter()
-                        .any(|m| matches!(m, GroupMember::Backend(idx, _) if *idx == i))
-                })
-                .map(|g| g.name.clone());
-
-            let status = e.status.lock();
-            let handshake_latency_ms = status.last_handshake_latency.map(|d| d.as_millis() as u64);
-
-            views.push(BackendStatusView {
-                name: e.info.name.clone(),
-                address: e.info.endpoint.display(),
-                healthy: status.healthy,
-                enabled: status.enabled,
-                last_latency_ms: status.last_latency.map(|d| d.as_millis() as u64),
-                consecutive_failures: status.consecutive_failures,
-                consecutive_successes: status.consecutive_successes,
-                history: status.history.iter().cloned().collect(),
-                bytes_up: e.traffic.bytes_up.load(Ordering::Relaxed),
-                bytes_down: e.traffic.bytes_down.load(Ordering::Relaxed),
-                active_connections: e.traffic.active_connections.load(Ordering::Relaxed),
-                total_connections: e.traffic.total_connections.load(Ordering::Relaxed),
-                pool_hits: e.traffic.pool_hits.load(Ordering::Relaxed),
-                pool_misses: e.traffic.pool_misses.load(Ordering::Relaxed),
-                pool_stale: e.traffic.pool_stale.load(Ordering::Relaxed),
-                handshake_latency_ms,
-                group: group_name,
-            });
-        }
-
-        fn build_tree_node(
-            target: &Target,
-            groups: &[Group],
-            views: &[BackendStatusView],
-        ) -> Option<TreeItem> {
-            match target {
-                Target::Backend(idx) => {
-                    if let Some(status) = views.get(*idx) {
-                        Some(TreeItem::Backend {
-                            status: status.clone(),
-                        })
-                    } else {
-                        None
-                    }
-                }
-                Target::Group(g_idx) => {
-                    if let Some(group) = groups.get(*g_idx) {
-                        let mut members = Vec::new();
-                        for member in &group.members {
-                            let member_target = match member {
-                                GroupMember::Backend(idx, _) => Target::Backend(*idx),
-                                GroupMember::Group(idx, _) => Target::Group(*idx),
-                            };
-                            if let Some(node) = build_tree_node(&member_target, groups, views) {
-                                members.push(node);
-                            }
-                        }
-                        let strategy_str = match group.strategy {
-                            crate::config::GroupStrategy::Failover => "failover",
-                            crate::config::GroupStrategy::UrlTest => "urltest",
-                            crate::config::GroupStrategy::LoadBalance => "loadbalance",
-                            crate::config::GroupStrategy::ConsistentHashing => "consistent_hashing",
-                            crate::config::GroupStrategy::WeightedRoundRobin => {
-                                "weighted_round_robin"
-                            }
-                        }
-                        .to_string();
-
-                        Some(TreeItem::Group {
-                            name: group.name.clone(),
-                            enabled: group.enabled,
-                            strategy: strategy_str,
-                            members,
-                        })
-                    } else {
-                        None
-                    }
-                }
-            }
-        }
-
-        for target in &guard.failover_order {
-            if let Some(node) = build_tree_node(target, &guard.groups, &views) {
-                tree.push(node);
-            }
-        }
-
-        tree
-    }
 }
 
 fn push_history(history: &mut VecDeque<HealthCheckResult>, result: HealthCheckResult) {
@@ -1008,158 +759,9 @@ fn push_history(history: &mut VecDeque<HealthCheckResult>, result: HealthCheckRe
     history.push_back(result);
 }
 
-/// Run the background candidate selector task.
-///
-/// Recalculates and updates the cached candidate list periodically (every 3 seconds)
-/// so that dynamic load balancing states are kept up-to-date with minimal latency
-/// and completely lock-free for the connection handling worker threads.
-pub async fn run_candidate_selector(
-    pool: BackendPool,
-    cancel: tokio_util::sync::CancellationToken,
-) {
-    let interval = std::time::Duration::from_secs(1);
-    let mut ticker = tokio::time::interval(interval);
-
-    // Skip the immediate tick so we tick 1s later
-    ticker.tick().await;
-
-    tracing::info!("candidate selector worker started");
-
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                tracing::debug!("candidate selector cancelled");
-                return;
-            }
-            _ = ticker.tick() => {
-                pool.recalculate_candidates().await;
-            }
-        }
-    }
-}
-
-/// Drain all pre-connected connections from the pool channel.
-fn drain_pool(rx: &flume::Receiver<BackendStream>) {
-    while rx.try_recv().is_ok() {}
-}
-
-/// Background task that keeps the connection pool filled for a backend.
-///
-/// **SOCKS5 backends**: performs TCP connect + auth handshake, storing an
-/// already-authenticated stream.  `socks5h_connect_target` runs on the hot path.
-///
-/// **Shadowsocks backends**: performs only TCP connect (no AEAD handshake — the
-/// target address is not known yet).  The raw `TcpStream` is stored; wrapping
-/// with `ProxyClientStream` happens in `route_and_connect` when the target is
-/// known.  This is the "handshake as early as possible" design: we spend the
-/// TCP RTT in the background so the hot path only pays for the in-memory crypto
-/// setup.
-///
-/// Exits cleanly when `cancel` is cancelled (backend removed during hot reload).
-#[inline]
-async fn allocate_backend_resource(info: &BackendInfo) -> std::io::Result<BackendStream> {
-    let start = std::time::Instant::now();
-
-    let connect = if info.is_anytls() {
-        crate::outbound::anytls::anytls_connect_fresh(info).await
-    } else {
-        crate::outbound::connect_endpoint(info, std::time::Duration::from_secs(10)).await
-    };
-
-    let mut stream = match connect {
-        Err(e) => return Err(e),
-        Ok(stream) if info.is_anytls() || info.is_shadowsocks() => stream,
-        Ok(stream) => crate::outbound::socks5h_authenticate(stream, info).await?,
-    };
-    stream.base_latency = start.elapsed();
-
-    #[cfg(target_os = "linux")]
-    let mut stream = stream;
-
-    #[cfg(target_os = "linux")]
-    {
-        if crate::relay::ZERO_COPY_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
-            use crate::relay::AsRawStreamRef;
-            if let Some(_) = stream.as_raw_stream_ref() {
-                if let Some(pipes) = crate::relay::create_preallocated_pipes() {
-                    stream.pipes = Some(pipes);
-                }
-            }
-        }
-    }
-
-    Ok(stream)
-}
-
-async fn refill_pool_task(
-    info: BackendInfo,
-    tx: flume::Sender<BackendStream>,
-    rx: flume::Receiver<BackendStream>,
-    cancel: CancellationToken,
-    mut rt_chg_signal: tokio::sync::watch::Receiver<u64>,
-) {
-    if info.is_direct() {
-        return;
-    }
-
-    let mut join_set = tokio::task::JoinSet::new();
-    let target = info.pool_size.max(1);
-    let mut pending_stream: Option<BackendStream> = None;
-
-    loop {
-        // Maintain concurrent connection attempts
-        while join_set.len() < target && pending_stream.is_none() {
-            let info = info.clone();
-            join_set.spawn(async move {
-                let res = allocate_backend_resource(&info).await;
-                if res.is_err() {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-                res
-            });
-        }
-
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return,
-            res = rt_chg_signal.changed() => {
-                if res.is_err() { return; }
-                drain_pool(&rx);
-                join_set.abort_all();
-                pending_stream = None;
-                tracing::info!(backend = %info.name, "connection pool drained due to route change");
-            }
-            res = async {
-                if let Some(stream) = pending_stream.take() {
-                    tx.send_async(stream).await.map_err(|e| e.into_inner())
-                } else {
-                    std::future::pending().await
-                }
-            } => {
-                if res.is_err() { return; } // channel closed
-                tracing::trace!(backend = %info.name, "pool refilled");
-            }
-            Some(res) = join_set.join_next(), if pending_stream.is_none() => {
-                match res {
-                    Ok(Ok(stream)) => {
-                        pending_stream = Some(stream);
-                    }
-                    Ok(Err(e)) => {
-                        tracing::debug!(
-                            backend = %info.name, error = %e,
-                            "connect failed; retrying in 5s"
-                        );
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use crate::backend::pool::*;
     use crate::config::GroupStrategy;
 
@@ -1700,9 +1302,17 @@ mod tests {
         };
         let info = BackendInfo::from_config(&cfg_tcp, 0, None).unwrap();
         match &info.endpoint {
-            BackendEndpoint::Tcp { host, port } => {
+            BackendEndpoint::Tcp {
+                host,
+                port,
+                resolved_addr,
+            } => {
                 assert_eq!(host, "127.0.0.1");
                 assert_eq!(*port, 1080);
+                assert_eq!(
+                    *resolved_addr,
+                    Some("127.0.0.1:1080".parse::<std::net::SocketAddr>().unwrap())
+                );
             }
             _ => panic!("Expected TCP endpoint"),
         }

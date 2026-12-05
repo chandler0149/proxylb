@@ -1,4 +1,4 @@
-//! ProxyLB — A high-performance SOCKS5 proxy load balancer.
+//! RaptorLB — A high-performance SOCKS5 proxy load balancer.
 //!
 //! Accepts SOCKS5 and Shadowsocks inbound connections, forwards them through
 //! an ordered list of SOCKS5h backends with health checking and failover.
@@ -33,15 +33,15 @@ use clap::Parser;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
-/// ProxyLB — SOCKS5 Proxy Load Balancer with Shadowsocks support.
+/// RaptorLB — SOCKS5 Proxy Load Balancer with Shadowsocks support.
 #[derive(Parser, Debug)]
-#[command(name = "proxylb", version = concat!(env!("CARGO_PKG_VERSION"), "-", env!("GIT_HASH")), about)]
+#[command(name = "raptorlb", version = concat!(env!("CARGO_PKG_VERSION"), "-", env!("GIT_HASH")), about)]
 struct Args {
     /// Path to the YAML configuration file.
     #[arg(short, long, default_value = "config.yaml")]
     config: PathBuf,
 
-    /// Log level (e.g. "info", "debug", "trace", "proxylb=debug").
+    /// Log level (e.g. "info", "debug", "trace", "raptorlb=debug").
     #[arg(short, long, default_value = "info")]
     log_level: String,
 
@@ -90,7 +90,7 @@ fn main() -> anyhow::Result<()> {
         Some(init_tracing(&args.log_level, &ancillary_cores))
     };
 
-    tracing::info!("ProxyLB starting...");
+    tracing::info!("RaptorLB starting...");
     tracing::info!(backends = config.backends.len(), "configuration loaded");
 
     #[cfg(unix)]
@@ -105,7 +105,7 @@ fn main() -> anyhow::Result<()> {
     // Builder for ancillary runtime.
     let mut ancillary_builder = tokio::runtime::Builder::new_multi_thread();
     ancillary_builder.enable_all();
-    ancillary_builder.thread_name("proxylb-ancillary");
+    ancillary_builder.thread_name("raptorlb-ancillary");
     if let Some(ref cores) = ancillary_cores {
         if !cores.is_empty() {
             let next_core_idx = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -113,7 +113,7 @@ fn main() -> anyhow::Result<()> {
             ancillary_builder.on_thread_start(move || {
                 let thread = std::thread::current();
                 let name = thread.name().unwrap_or("");
-                if name.starts_with("proxylb-ancillary") {
+                if name.starts_with("raptorlb-ancillary") {
                     let idx = next_core_idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if let Some(&core_num) = cores.get(idx % cores.len()) {
                         if let Some(core_ids) = core_affinity::get_core_ids() {
@@ -217,7 +217,7 @@ async fn main_async(
         .unwrap_or("/var/lib")
         .trim_end_matches('/')
         .to_string()
-        + "/proxylb.db";
+        + "/raptorlb.db";
 
     let (hook_tx, hook_rx) = tokio::sync::mpsc::unbounded_channel();
 
@@ -327,13 +327,53 @@ async fn main_async(
         }
     }
 
+    // Build shared pre-compiled inbound handlers once (instead of per-worker-thread),
+    // and start each inbound's local FilterManager once on the ancillary runtime.
+    let mut prebuilt_inbounds: Vec<(
+        config::InboundItemConfig,
+        std::sync::Arc<crate::inbound::PrebuiltInboundHandler>,
+    )> = Vec::new();
+    for inbound_item in config.all_inbounds() {
+        let listen = inbound_item.listen().to_string();
+        match crate::inbound::PrebuiltInboundHandler::from_config(&inbound_item, &pool) {
+            Ok(handler) => {
+                let handler = std::sync::Arc::new(handler);
+                let filter_cfg = match &inbound_item {
+                    config::InboundItemConfig::Socks5 { filter, .. }
+                    | config::InboundItemConfig::Shadowsocks { filter, .. }
+                    | config::InboundItemConfig::Http { filter, .. }
+                    | config::InboundItemConfig::Mtproto { filter, .. } => filter.clone(),
+                };
+                if let (Some(f_cfg), Some(mgr)) = (filter_cfg, handler.local_filter()) {
+                    let mgr_clone = mgr.clone();
+                    let pool_clone = pool.clone();
+                    let token = adblock_cancel.clone();
+                    ancillary_handles.push(ancillary_handle.spawn(async move {
+                        crate::filter::start_filter_manager(
+                            mgr_clone,
+                            pool_clone,
+                            f_cfg,
+                            token,
+                        )
+                        .await;
+                    }));
+                }
+                prebuilt_inbounds.push((inbound_item, handler));
+            }
+            Err(e) => {
+                tracing::error!(listen = %listen, error = %e, "failed to prebuild inbound handler");
+            }
+        }
+    }
+    let prebuilt_inbounds = std::sync::Arc::new(prebuilt_inbounds);
+
     let inbound_cancel = CancellationToken::new();
     let mut worker_threads = Vec::new();
     let mut worker_handle_rxs = Vec::with_capacity(worker_cores.len());
 
     for (i, &core_num) in worker_cores.iter().enumerate() {
         let pool = pool.clone();
-        let config = config.clone();
+        let prebuilt_for_worker = prebuilt_inbounds.clone();
         let cancel = inbound_cancel.clone();
         let (rt_tx, rt_rx) = tokio::sync::oneshot::channel::<tokio::runtime::Handle>();
         worker_handle_rxs.push(rt_rx);
@@ -346,7 +386,7 @@ async fn main_async(
         }
 
         let thread = std::thread::Builder::new()
-            .name(format!("proxylb-worker-{}", i))
+            .name(format!("raptorlb-worker-{}", i))
             .spawn(move || {
                 if let Some(core_ids) = core_affinity::get_core_ids() {
                     if let Some(core_id) = core_ids.into_iter().find(|c| c.id == core_num) {
@@ -360,249 +400,31 @@ async fn main_async(
                     .unwrap();
                 let _ = rt_tx.send(rt.handle().clone());
 
-                rt.block_on(async move {
-                    let mut handles = Vec::new();
+                let local = tokio::task::LocalSet::new();
+                rt.block_on(local.run_until(async move {
+                    let mut handles = Vec::with_capacity(prebuilt_for_worker.len());
 
-                    for inbound_item in config.all_inbounds() {
-                        let listen_addr = match &inbound_item {
-                            crate::config::InboundItemConfig::Socks5 { listen, .. } => listen,
-                            crate::config::InboundItemConfig::Shadowsocks { listen, .. } => listen,
-                            crate::config::InboundItemConfig::Http { listen, .. } => listen,
-                            crate::config::InboundItemConfig::Mtproto { listen, .. } => listen,
-                        };
-                        let prebound_uds = local_uds_listeners.remove(listen_addr);
-
+                    for (inbound_item, handler) in prebuilt_for_worker.iter() {
+                        let listen_addr = inbound_item.listen().to_string();
+                        let prebound_uds = local_uds_listeners.remove(&listen_addr);
                         let inbound_pool = pool.clone();
                         let cancel_clone = cancel.clone();
-                        match inbound_item {
-                            crate::config::InboundItemConfig::Socks5 {
-                                listen,
-                                filter,
-                                tls: tls_cfg,
-                                username,
-                                password,
-                                route,
-                                network,
-                                ..
-                            } => {
-                                let local_filter_manager = filter.as_ref().map(|f| {
-                                    let mgr =
-                                        std::sync::Arc::new(crate::filter::FilterManager::new(
-                                            f,
-                                            Some("/var/lib/proxylb.db"),
-                                        ));
-                                    let cancel_for_filter = cancel_clone.clone();
-                                    let pool_for_filter = inbound_pool.clone();
-                                    let f_clone = f.clone();
-                                    let mgr_clone = mgr.clone();
-                                    tokio::spawn(async move {
-                                        crate::filter::start_filter_manager(
-                                            mgr_clone,
-                                            pool_for_filter,
-                                            f_clone,
-                                            cancel_for_filter,
-                                        )
-                                        .await;
-                                    });
-                                    mgr
-                                });
-                                let stats = pool.register_inbound(
-                                    format!("SOCKS5 ({})", listen),
-                                    listen.clone(),
-                                    "socks5".to_string(),
-                                );
-                                let route_idx =
-                                    route.as_ref().and_then(|r| pool.get_route_index(r));
-                                handles.push(tokio::spawn(async move {
-                                    if let Err(e) = crate::inbound::socks5::run_socks5_inbound(
-                                        listen,
-                                        inbound_pool,
-                                        stats,
-                                        local_filter_manager,
-                                        tls_cfg,
-                                        username,
-                                        password,
-                                        route_idx,
-                                        cancel_clone,
-                                        prebound_uds,
-                                        network.as_deref() == Some("tcp_udp"),
-                                    )
-                                    .await
-                                    {
-                                        tracing::error!(error = %e, "SOCKS5 inbound failed");
-                                    }
-                                }));
+                        let handler_clone = handler.clone();
+                        let label = handler_clone.label();
+
+                        handles.push(tokio::task::spawn_local(async move {
+                            if let Err(e) = crate::inbound::run_prebuilt_inbound(
+                                handler_clone,
+                                listen_addr,
+                                inbound_pool,
+                                cancel_clone,
+                                prebound_uds,
+                            )
+                            .await
+                            {
+                                tracing::error!(kind = label, error = %e, "inbound listener failed");
                             }
-                            crate::config::InboundItemConfig::Shadowsocks {
-                                listen,
-                                password,
-                                method,
-                                filter,
-                                tls: tls_cfg,
-                                route,
-                                network,
-                                ..
-                            } => {
-                                let local_filter_manager = filter.as_ref().map(|f| {
-                                    let mgr =
-                                        std::sync::Arc::new(crate::filter::FilterManager::new(
-                                            f,
-                                            Some("/var/lib/proxylb.db"),
-                                        ));
-                                    let cancel_for_filter = cancel_clone.clone();
-                                    let pool_for_filter = inbound_pool.clone();
-                                    let f_clone = f.clone();
-                                    let mgr_clone = mgr.clone();
-                                    tokio::spawn(async move {
-                                        crate::filter::start_filter_manager(
-                                            mgr_clone,
-                                            pool_for_filter,
-                                            f_clone,
-                                            cancel_for_filter,
-                                        )
-                                        .await;
-                                    });
-                                    mgr
-                                });
-                                let stats = pool.register_inbound(
-                                    format!("Shadowsocks ({})", listen),
-                                    listen.clone(),
-                                    "shadowsocks".to_string(),
-                                );
-                                let route_idx =
-                                    route.as_ref().and_then(|r| pool.get_route_index(r));
-                                handles.push(tokio::spawn(async move {
-                                    if let Err(e) =
-                                        crate::inbound::shadowsocks::run_shadowsocks_inbound(
-                                            listen,
-                                            password,
-                                            method,
-                                            inbound_pool,
-                                            stats,
-                                            local_filter_manager,
-                                            tls_cfg,
-                                            route_idx,
-                                            cancel_clone,
-                                            prebound_uds,
-                                            network.as_deref() == Some("tcp_udp"),
-                                        )
-                                        .await
-                                    {
-                                        tracing::error!(error = %e, "Shadowsocks inbound failed");
-                                    }
-                                }));
-                            }
-                            crate::config::InboundItemConfig::Http {
-                                listen,
-                                filter,
-                                tls: tls_cfg,
-                                username,
-                                password,
-                                route,
-                                ..
-                            } => {
-                                let local_filter_manager = filter.as_ref().map(|f| {
-                                    let mgr =
-                                        std::sync::Arc::new(crate::filter::FilterManager::new(
-                                            f,
-                                            Some("/var/lib/proxylb.db"),
-                                        ));
-                                    let cancel_for_filter = cancel_clone.clone();
-                                    let pool_for_filter = inbound_pool.clone();
-                                    let f_clone = f.clone();
-                                    let mgr_clone = mgr.clone();
-                                    tokio::spawn(async move {
-                                        crate::filter::start_filter_manager(
-                                            mgr_clone,
-                                            pool_for_filter,
-                                            f_clone,
-                                            cancel_for_filter,
-                                        )
-                                        .await;
-                                    });
-                                    mgr
-                                });
-                                let stats = pool.register_inbound(
-                                    format!("HTTP ({})", listen),
-                                    listen.clone(),
-                                    "http".to_string(),
-                                );
-                                let route_idx =
-                                    route.as_ref().and_then(|r| pool.get_route_index(r));
-                                handles.push(tokio::spawn(async move {
-                                    if let Err(e) = crate::inbound::http::run_http_inbound(
-                                        listen,
-                                        inbound_pool,
-                                        stats,
-                                        local_filter_manager,
-                                        tls_cfg,
-                                        username,
-                                        password,
-                                        route_idx,
-                                        cancel_clone,
-                                        prebound_uds,
-                                    )
-                                    .await
-                                    {
-                                        tracing::error!(error = %e, "HTTP inbound failed");
-                                    }
-                                }));
-                            }
-                            crate::config::InboundItemConfig::Mtproto {
-                                listen,
-                                password: secret,
-                                tls: tls_cfg,
-                                filter,
-                                route,
-                                ..
-                            } => {
-                                let local_filter_manager = filter.as_ref().map(|f| {
-                                    let mgr =
-                                        std::sync::Arc::new(crate::filter::FilterManager::new(
-                                            f,
-                                            Some("/var/lib/proxylb.db"),
-                                        ));
-                                    let cancel_for_filter = cancel_clone.clone();
-                                    let pool_for_filter = inbound_pool.clone();
-                                    let f_clone = f.clone();
-                                    let mgr_clone = mgr.clone();
-                                    tokio::spawn(async move {
-                                        crate::filter::start_filter_manager(
-                                            mgr_clone,
-                                            pool_for_filter,
-                                            f_clone,
-                                            cancel_for_filter,
-                                        )
-                                        .await;
-                                    });
-                                    mgr
-                                });
-                                let stats = pool.register_inbound(
-                                    format!("MTProto ({})", listen),
-                                    listen.clone(),
-                                    "mtproto".to_string(),
-                                );
-                                let route_idx =
-                                    route.as_ref().and_then(|r| pool.get_route_index(r));
-                                handles.push(tokio::spawn(async move {
-                                    if let Err(e) = crate::inbound::mtproto::run_mtproto_inbound(
-                                        listen,
-                                        inbound_pool,
-                                        stats,
-                                        local_filter_manager,
-                                        secret,
-                                        tls_cfg,
-                                        route_idx,
-                                        cancel_clone,
-                                        prebound_uds,
-                                    )
-                                    .await
-                                    {
-                                        tracing::error!(error = %e, "MTProto inbound failed");
-                                    }
-                                }));
-                            }
-                        }
+                        }));
                     }
 
                     // Wait forever unless cancelled
@@ -621,7 +443,7 @@ async fn main_async(
                     for h in handles {
                         let _ = h.await;
                     }
-                });
+                }));
             })
             .unwrap();
         worker_threads.push(thread);
@@ -642,16 +464,18 @@ async fn main_async(
     frpc::start_frpc_clients(
         &config,
         pool.clone(),
+        &prebuilt_inbounds,
         frpc_cancel.clone(),
         &ancillary_handle,
         worker_handles.clone(),
+        Some(hook_tx.clone()),
     );
 
     // Keep a snapshot of the initial inbound config to detect unsupported
     // listener-address changes on reload (those require a restart).
     let initial_inbounds = config.all_inbounds();
 
-    tracing::info!("ProxyLB is running. Send SIGHUP to reload config, Ctrl+C to stop.");
+    tracing::info!("RaptorLB is running. Send SIGHUP to reload config, Ctrl+C to stop.");
 
     // Set up SIGHUP listener (Unix-only).
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
@@ -672,6 +496,7 @@ async fn main_async(
                     &mut adblock_cancel,
                     &mut frpc_cancel,
                     &initial_inbounds,
+                    &prebuilt_inbounds,
                     &ancillary_handle,
                     &worker_handles,
                     Some(hook_tx.clone()),
@@ -702,7 +527,7 @@ async fn main_async(
         handle.abort();
     }
 
-    tracing::info!("ProxyLB stopped.");
+    tracing::info!("RaptorLB stopped.");
     Ok(())
 }
 
@@ -714,6 +539,10 @@ async fn perform_hot_reload(
     adblock_cancel: &mut CancellationToken,
     frpc_cancel: &mut CancellationToken,
     initial_inbounds: &[config::InboundItemConfig],
+    prebuilt_inbounds: &[(
+        config::InboundItemConfig,
+        std::sync::Arc<crate::inbound::PrebuiltInboundHandler>,
+    )],
     ancillary_handle: &tokio::runtime::Handle,
     worker_handles: &std::sync::Arc<Vec<tokio::runtime::Handle>>,
     hook_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::hook::HookEvent>>,
@@ -735,9 +564,11 @@ async fn perform_hot_reload(
     frpc::start_frpc_clients(
         &new_config,
         pool.clone(),
+        prebuilt_inbounds,
         frpc_cancel.clone(),
         ancillary_handle,
         worker_handles.clone(),
+        hook_tx.clone(),
     );
 
     // Update filter enabled state.

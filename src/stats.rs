@@ -1,7 +1,12 @@
 use dashmap::DashMap;
 use serde::Serialize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+#[cfg(feature = "fast-hash")]
+type FastBuildHasher = rustc_hash::FxBuildHasher;
+#[cfg(not(feature = "fast-hash"))]
+type FastBuildHasher = std::collections::hash_map::RandomState;
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub enum ClientId {
@@ -18,6 +23,7 @@ impl std::fmt::Display for ClientId {
     }
 }
 
+#[repr(align(64))]
 #[derive(Default)]
 pub struct ClientStats {
     pub total_connections: AtomicU64,
@@ -35,17 +41,24 @@ pub struct ClientStatsView {
 
 #[derive(Clone)]
 pub struct ClientStatsManager {
-    map: Arc<DashMap<ClientId, Arc<ClientStats>>>,
+    map: Arc<DashMap<ClientId, Arc<ClientStats>, FastBuildHasher>>,
+    /// Lock-free dedicated fast-path slot for all Unix domain socket connections.
+    unix_stats: Arc<ClientStats>,
 }
 
 impl ClientStatsManager {
     pub fn new() -> Self {
         Self {
-            map: Arc::new(DashMap::new()),
+            map: Arc::new(DashMap::with_hasher(FastBuildHasher::default())),
+            unix_stats: Arc::new(ClientStats::default()),
         }
     }
 
+    #[inline]
     pub fn get_or_create(&self, id: &ClientId) -> Arc<ClientStats> {
+        if matches!(id, ClientId::Unix) {
+            return Arc::clone(&self.unix_stats);
+        }
         if let Some(stats) = self.map.get(id) {
             return stats.clone();
         }
@@ -69,6 +82,17 @@ impl ClientStatsManager {
                 }
             })
             .collect();
+
+        let unix_conns = self.unix_stats.total_connections.load(Ordering::Relaxed);
+        if unix_conns > 0 {
+            views.push(ClientStatsView {
+                ip: "unix".to_string(),
+                total_connections: unix_conns,
+                tx_bytes: self.unix_stats.tx_bytes.load(Ordering::Relaxed),
+                rx_bytes: self.unix_stats.rx_bytes.load(Ordering::Relaxed),
+            });
+        }
+
         // Sort by data usage (tx + rx) descending
         views.sort_unstable_by_key(|v| std::cmp::Reverse(v.tx_bytes + v.rx_bytes));
         views.truncate(100);
@@ -76,6 +100,7 @@ impl ClientStatsManager {
     }
 }
 
+#[repr(align(64))]
 #[derive(Default)]
 pub struct DomainStats {
     pub total_connections: AtomicU64,
@@ -91,18 +116,22 @@ pub struct DomainStatsView {
     pub rx_bytes: u64,
 }
 
-use std::sync::atomic::AtomicBool;
+const DOMAIN_STATS_HIGH_WATERMARK: usize = 512;
+const DOMAIN_STATS_PRUNE_TARGET: usize = 256;
 
 #[derive(Clone)]
 pub struct DomainStatsManager {
-    map: Arc<DashMap<String, Arc<DomainStats>>>,
+    map: Arc<DashMap<String, Arc<DomainStats>, FastBuildHasher>>,
     is_pruning: Arc<AtomicBool>,
 }
 
 impl DomainStatsManager {
     pub fn new() -> Self {
         Self {
-            map: Arc::new(DashMap::new()),
+            map: Arc::new(DashMap::with_capacity_and_hasher(
+                DOMAIN_STATS_HIGH_WATERMARK,
+                FastBuildHasher::default(),
+            )),
             is_pruning: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -112,14 +141,15 @@ impl DomainStatsManager {
             return stats.clone();
         }
 
-        // Amortize pruning to avoid iterating on every single insert once we hit 15.
-        // If it grows to 30, we prune it back down to the top 15 to save memory.
-        // Use an AtomicBool to prevent race conditions (multiple threads pruning at once).
-        if self.map.len() >= 30 {
-            if !self.is_pruning.swap(true, Ordering::Acquire) {
-                self.prune_to(15);
-                self.is_pruning.store(false, Ordering::Release);
-            }
+        if self.map.len() >= DOMAIN_STATS_HIGH_WATERMARK
+            && !self.is_pruning.swap(true, Ordering::Acquire)
+        {
+            let this = self.clone();
+            // Offload shard iteration & sorting off the hot accept path when a background pool exists.
+            std::thread::spawn(move || {
+                this.prune_to(DOMAIN_STATS_PRUNE_TARGET);
+                this.is_pruning.store(false, Ordering::Release);
+            });
         }
 
         self.map

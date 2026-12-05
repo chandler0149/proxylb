@@ -144,8 +144,8 @@ impl crate::relay::AsRawStreamRef for InboundStream {
 // ─── Generic accept loop ──────────────────────────────────────────────────────
 
 /// Drive `listener` until `cancel` fires, spawning `on_accept(stream, addr)`
-/// for every incoming connection. The closure is called with a cloned context
-/// each iteration (all captured `Arc`s are cheap to clone).
+/// onto the worker's single-threaded `LocalSet` (avoiding cross-thread atomic
+/// task synchronization on per-core worker runtimes).
 pub async fn run_accept_loop<F, Fut>(
     listener: BoundListener,
     cancel: CancellationToken,
@@ -153,8 +153,8 @@ pub async fn run_accept_loop<F, Fut>(
     on_accept: F,
 ) -> anyhow::Result<()>
 where
-    F: Fn(InboundStream, crate::stats::ClientId) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
+    F: Fn(InboundStream, crate::stats::ClientId) -> Fut + 'static,
+    Fut: Future<Output = ()> + 'static,
 {
     loop {
         tokio::select! {
@@ -162,7 +162,7 @@ where
             _ = cancel.cancelled() => break,
             res = listener.accept() => match res {
                 Ok((stream, client_id)) => {
-                    tokio::spawn(on_accept(stream, client_id));
+                    tokio::task::spawn_local(on_accept(stream, client_id));
                 }
                 Err(e) => { tracing::warn!(error = %e, "{protocol} accept error"); }
             }
@@ -301,6 +301,7 @@ pub enum PrebuiltInboundHandler {
         tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
         state: shadowsocks::PrebuiltSsState,
         route_idx: Option<usize>,
+        udp_enabled: bool,
     },
     Http {
         stats: Arc<crate::backend::InboundStats>,
@@ -367,6 +368,7 @@ impl PrebuiltInboundHandler {
                 tls,
                 filter,
                 route,
+                network,
                 ..
             } => {
                 let local_filter = filter.as_ref().map(|f| {
@@ -392,6 +394,7 @@ impl PrebuiltInboundHandler {
                     tls_acceptor,
                     state,
                     route_idx,
+                    udp_enabled: network.as_deref() == Some("tcp_udp"),
                 })
             }
             crate::config::InboundItemConfig::Http {
@@ -458,6 +461,24 @@ impl PrebuiltInboundHandler {
         }
     }
 
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Socks5 { .. } => "SOCKS5",
+            Self::Shadowsocks { .. } => "Shadowsocks",
+            Self::Http { .. } => "HTTP",
+            Self::Mtproto { .. } => "MTProto",
+        }
+    }
+
+    pub fn local_filter(&self) -> Option<&Arc<crate::filter::FilterManager>> {
+        match self {
+            Self::Socks5 { local_filter, .. }
+            | Self::Shadowsocks { local_filter, .. }
+            | Self::Http { local_filter, .. }
+            | Self::Mtproto { local_filter, .. } => local_filter.as_ref(),
+        }
+    }
+
     pub async fn dispatch<S>(
         &self,
         stream: S,
@@ -500,6 +521,7 @@ impl PrebuiltInboundHandler {
                 tls_acceptor,
                 state,
                 route_idx,
+                ..
             } => {
                 shadowsocks::serve_ss_stream_prebuilt(
                     stream,
@@ -555,14 +577,73 @@ impl PrebuiltInboundHandler {
     }
 }
 
+/// Run an inbound TCP/UDS listener using a pre-built, shared `PrebuiltInboundHandler`.
+pub async fn run_prebuilt_inbound(
+    handler: Arc<PrebuiltInboundHandler>,
+    listen_addr: String,
+    pool: crate::backend::BackendPool,
+    cancel: CancellationToken,
+    prebound_uds: Option<std::os::unix::net::UnixListener>,
+) -> anyhow::Result<()> {
+    let label = handler.label();
+    let listener = BoundListener::bind(&listen_addr, prebound_uds).await?;
+    tracing::info!(listen = %listen_addr, kind = label, "Inbound listener started");
+
+    if let PrebuiltInboundHandler::Shadowsocks {
+        state,
+        route_idx,
+        udp_enabled: true,
+        ..
+    } = handler.as_ref()
+    {
+        let listen_addr_clone = listen_addr.clone();
+        let password_clone = state.password.to_string();
+        let method = state.method;
+        let pool_clone = pool.clone();
+        let route_idx = *route_idx;
+        tokio::spawn(async move {
+            if let Err(e) = shadowsocks::run_shadowsocks_udp(
+                listen_addr_clone,
+                password_clone,
+                method,
+                pool_clone,
+                route_idx,
+            )
+            .await
+            {
+                tracing::error!("Shadowsocks UDP error: {}", e);
+            }
+        });
+    }
+
+    run_accept_loop(listener, cancel, label, move |stream, client_id| {
+        let handler = Arc::clone(&handler);
+        let pool = pool.clone();
+        async move {
+            if let Err(e) = handler.dispatch(stream, client_id.clone(), pool).await {
+                tracing::debug!(client = %client_id, kind = label, error = %e, "Inbound connection failed");
+            }
+        }
+    })
+    .await
+}
+
 /// Helper function to check if a target address points to a private/loopback address.
-#[allow(dead_code)]
+#[inline]
 pub fn is_private_target_sync(target: &crate::outbound::TargetAddr) -> bool {
     match target {
         crate::outbound::TargetAddr::Ip(addr) => is_private_ip(addr.ip()),
         crate::outbound::TargetAddr::Domain(host, _port) => {
-            let host_lower = host.to_lowercase();
-            host_lower == "localhost" || host_lower.ends_with(".local")
+            if host.eq_ignore_ascii_case("localhost") {
+                return true;
+            }
+            if host.len() >= 6 {
+                let suffix = &host[host.len() - 6..];
+                if suffix.eq_ignore_ascii_case(".local") {
+                    return true;
+                }
+            }
+            false
         }
     }
 }
