@@ -102,7 +102,7 @@ pub async fn run_shadowsocks_inbound(
     .await
 }
 
-async fn run_shadowsocks_udp(
+pub(super) async fn run_shadowsocks_udp(
     listen_addr: String,
     password: String,
     method: CipherKind,
@@ -202,6 +202,7 @@ pub struct PrebuiltSsState {
     pub context: SharedContext,
     pub method: CipherKind,
     pub key: Arc<[u8]>,
+    pub password: Arc<String>,
 }
 
 impl PrebuiltSsState {
@@ -218,6 +219,7 @@ impl PrebuiltSsState {
             context,
             method,
             key,
+            password: Arc::new(password.to_string()),
         })
     }
 }
