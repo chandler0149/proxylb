@@ -82,6 +82,7 @@ pub struct FrpcRuntimeCounters {
     pub pool_misses: AtomicU64,
     pub active_work_conns: AtomicI64,
     pub total_work_conns: AtomicU64,
+    pub disconnect_count: AtomicU64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,6 +99,9 @@ pub struct FrpcServerStatusView {
     pub pool_misses: u64,
     pub active_work_conns: i64,
     pub total_work_conns: u64,
+    pub disconnect_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_login_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

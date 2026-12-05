@@ -335,6 +335,7 @@ impl BackendPool {
                 v.pool_misses = s.runtime_counters.pool_misses.load(Ordering::Relaxed);
                 v.active_work_conns = s.runtime_counters.active_work_conns.load(Ordering::Relaxed);
                 v.total_work_conns = s.runtime_counters.total_work_conns.load(Ordering::Relaxed);
+                v.disconnect_count = s.runtime_counters.disconnect_count.load(Ordering::Relaxed);
                 v
             })
             .collect()

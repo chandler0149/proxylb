@@ -276,6 +276,8 @@ body {
   transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .inbound-card.collapsed {
@@ -384,6 +386,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 
 .inbound-stat-label {
@@ -842,6 +845,32 @@ input:checked + .slider:before {
   font-weight: 600;
 }
 
+.frpc-proxies-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.frpc-proxies-table th,
+.frpc-proxies-table td {
+  white-space: nowrap;
+}
+
+.frpc-proxies-table td.frpc-inbound-cell {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.frpc-proxies-table th.frpc-port-col,
+.frpc-proxies-table td.frpc-port-col {
+  width: 72px;
+}
+
+.frpc-proxies-table th.frpc-status-col,
+.frpc-proxies-table td.frpc-status-col {
+  width: 68px;
+  text-align: right;
+}
+
 .error-text {
   color: var(--accent-red);
   font-size: 0.7rem;
@@ -949,14 +978,39 @@ input:checked + .slider:before {
 
 @media (max-width: 1000px) {
   .header { flex-direction: column; align-items: flex-start; gap: 1rem; }
-  .header-controls { width: 100%; justify-content: space-between; }
+  .header-controls { width: 100%; justify-content: space-between; flex-wrap: wrap; gap: 0.65rem; }
+}
+
+@media (max-width: 768px) {
+  .api-config { flex: 1 1 100%; }
+  .api-config input { width: 100%; min-width: 0; }
+  .tree-root { padding-left: 0.85rem; }
 }
 
 @media (max-width: 600px) {
-  body { padding: 1.5rem 1rem; }
-  .tree-group-children, .backends-grid { grid-template-columns: 1fr; gap: 0.5rem; }
-  .traffic-row, .pool-row { grid-template-columns: 1fr; gap: 0.5rem; }
-  .tree-group-card, .card { padding: 0.8rem; }
+  body { padding: 0.75rem; }
+  .container { gap: 1.25rem; }
+  .header { padding-bottom: 1rem; }
+  .header-title-area h1 { font-size: 1.5rem; }
+  .header-title-area .subtitle { font-size: 0.82rem; }
+  .section-title { font-size: 1.05rem; margin-bottom: 0.75rem; }
+  .summary-grid,
+  .cards-grid,
+  .inbounds-grid,
+  .tree-group-children,
+  .backends-grid {
+    grid-template-columns: 1fr;
+    gap: 0.75rem;
+  }
+  .traffic-row, .pool-row { grid-template-columns: repeat(2, 1fr); gap: 0.45rem; }
+  .tree-group-card, .card, .inbound-card { padding: 0.8rem; }
+  .tree-group-header { flex-wrap: wrap; gap: 8px; margin-bottom: 0.9rem; }
+  .view-tabs { width: 100%; overflow-x: auto; }
+  .tab-btn { flex: 1 1 auto; padding: 6px 10px; font-size: 0.8rem; white-space: nowrap; }
   .metric-value { font-size: 1rem; }
-  .history-table th, .history-table td { padding: 0.5rem; font-size: 0.8rem; }
+  .history-table th, .history-table td { padding: 5px 4px; font-size: 0.72rem; }
+  .frpc-proxies-table th.frpc-port-col,
+  .frpc-proxies-table td.frpc-port-col { width: 58px; }
+  .frpc-proxies-table th.frpc-status-col,
+  .frpc-proxies-table td.frpc-status-col { width: 58px; }
 }

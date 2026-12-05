@@ -924,7 +924,7 @@ function App() {
                         Endpoint: {srv.endpoint}{srv.user ? ` • User: ${srv.user}` : ''}
                       </div>
                       <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '4px', fontFamily: 'var(--font-mono)' }}>
-                        Forwards: {registeredCount}/{totalProxies} active • Pool: {srv.pool_count}
+                        Forwards: {registeredCount}/{totalProxies} active • Pool: {srv.pool_count}{(srv.disconnect_count || 0) > 0 ? ` • Disconnects: ${srv.disconnect_count}` : ''}
                       </div>
                     </div>
                     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', flexShrink: 0 }}>
@@ -953,6 +953,18 @@ function App() {
                             {srv.pool_hits || 0} / {srv.pool_misses || 0} ({hitRate})
                           </span>
                         </div>
+                        <div className="inbound-stat-item">
+                          <span className="inbound-stat-label">Last Login</span>
+                          <span className="inbound-stat-value" title={srv.last_login_at || ''} style={{ fontSize: '0.8rem' }}>
+                            {srv.last_login_at ? new Date(srv.last_login_at).toLocaleString() : '—'}
+                          </span>
+                        </div>
+                        <div className="inbound-stat-item">
+                          <span className="inbound-stat-label">Disconnects</span>
+                          <span className="inbound-stat-value" style={{ color: (srv.disconnect_count || 0) > 0 ? 'var(--accent-red)' : 'var(--text-secondary)' }}>
+                            {srv.disconnect_count || 0}
+                          </span>
+                        </div>
                         {srv.run_id && (
                           <div className="inbound-stat-item">
                             <span className="inbound-stat-label">Run ID</span>
@@ -974,25 +986,25 @@ function App() {
                       )}
 
                       {srv.proxies && srv.proxies.length > 0 && (
-                        <div style={{ marginTop: '10px' }}>
+                        <div style={{ marginTop: '10px', overflowX: 'auto' }}>
                           <div className="history-title" style={{ marginBottom: '6px' }}>Forwarded Inbound Proxies</div>
-                          <table className="history-table">
+                          <table className="history-table frpc-proxies-table">
                             <thead>
                               <tr>
                                 <th>Local Inbound</th>
-                                <th>Remote Port</th>
-                                <th>Status</th>
+                                <th className="frpc-port-col">Port</th>
+                                <th className="frpc-status-col">Status</th>
                               </tr>
                             </thead>
                             <tbody>
                               {srv.proxies.map((p, pIdx) => (
                                 <tr key={pIdx}>
-                                  <td title={p.proxy_name}>
+                                  <td className="frpc-inbound-cell" title={`${p.inbound_type.toUpperCase()} ${p.inbound_listen} (${p.proxy_name})`}>
                                     <span style={{ textTransform: 'uppercase', fontWeight: 600, fontSize: '0.7rem', marginRight: '4px', color: 'var(--accent-blue)' }}>{p.inbound_type}</span>
                                     {p.inbound_listen}
                                   </td>
-                                  <td>:{p.remote_port}</td>
-                                  <td className={p.registered ? 'history-success' : 'history-fail'} title={p.error || p.remote_addr || ''}>
+                                  <td className="frpc-port-col">:{p.remote_port}</td>
+                                  <td className={`frpc-status-col ${p.registered ? 'history-success' : 'history-fail'}`} title={p.error || p.remote_addr || ''}>
                                     {p.registered ? '✓ LIVE' : (p.error ? '✗ ERR' : '…')}
                                   </td>
                                 </tr>
@@ -1012,7 +1024,7 @@ function App() {
 
       {/* 3. Group and Standalone Backend Stats */}
       <div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '1.25rem' }}>
           <h2 className="section-title" style={{ marginBottom: 0 }}>🌳 Backends & Routing Groups</h2>
           <div className="view-tabs">
             <button

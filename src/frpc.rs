@@ -29,7 +29,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, mpsc};
 use tokio_rustls::client::TlsStream;
 use tokio_util::sync::CancellationToken;
 
@@ -521,9 +521,41 @@ impl YamuxFrame {
 struct YamuxStreamShared {
     send_window: AtomicU32,
     pending_window_ack: AtomicU32,
-    send_notify: Notify,
+    send_waker: parking_lot::Mutex<Option<std::task::Waker>>,
     peer_closed: AtomicBool,
     reset: AtomicBool,
+    reset_reason: parking_lot::Mutex<Option<String>>,
+}
+
+impl YamuxStreamShared {
+    fn new() -> Self {
+        Self {
+            send_window: AtomicU32::new(YAMUX_INITIAL_WINDOW),
+            pending_window_ack: AtomicU32::new(0),
+            send_waker: parking_lot::Mutex::new(None),
+            peer_closed: AtomicBool::new(false),
+            reset: AtomicBool::new(false),
+            reset_reason: parking_lot::Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    fn wake_sender(&self) {
+        if let Some(waker) = self.send_waker.lock().take() {
+            waker.wake();
+        }
+    }
+
+    fn set_reset(&self, reason: String) {
+        let mut r = self.reset_reason.lock();
+        if r.is_none() {
+            *r = Some(reason);
+        }
+        drop(r);
+        self.reset.store(true, Ordering::Release);
+        self.peer_closed.store(true, Ordering::Release);
+        self.wake_sender();
+    }
 }
 
 enum YamuxControl {
@@ -629,14 +661,15 @@ impl YamuxSession {
             let mut read_buf = BytesMut::with_capacity(65536);
             let mut streams: FxHashMap<
                 u32,
-                (mpsc::UnboundedSender<Bytes>, Arc<YamuxStreamShared>),
+                (Option<mpsc::UnboundedSender<Bytes>>, Arc<YamuxStreamShared>),
             > = FxHashMap::default();
+            let mut close_reason = "yamux session closed".to_string();
 
             loop {
                 while let Ok(ctrl) = ctrl_rx.try_recv() {
                     match ctrl {
                         YamuxControl::AddStream(id, tx, shared) => {
-                            streams.insert(id, (tx, shared));
+                            streams.insert(id, (Some(tx), shared));
                         }
                         YamuxControl::RemoveStream(id) => {
                             streams.remove(&id);
@@ -649,18 +682,29 @@ impl YamuxSession {
                     ctrl = ctrl_rx.recv() => {
                         match ctrl {
                             Some(YamuxControl::AddStream(id, tx, shared)) => {
-                                streams.insert(id, (tx, shared));
+                                streams.insert(id, (Some(tx), shared));
                             }
                             Some(YamuxControl::RemoveStream(id)) => {
                                 streams.remove(&id);
                             }
-                            None => break,
+                            None => {
+                                close_reason = "yamux session dropped".to_string();
+                                break;
+                            }
                         }
                     }
                     res = rd.read_buf(&mut read_buf) => {
                         match res {
-                            Ok(0) | Err(_) => break,
+                            Ok(0) => {
+                                close_reason = "yamux peer closed TCP connection (EOF)".to_string();
+                                break;
+                            }
+                            Err(e) => {
+                                close_reason = format!("yamux transport read error: {}", e);
+                                break;
+                            }
                             Ok(_) => {
+                                let mut go_away = false;
                                 while read_buf.len() >= 12 {
                                     let _version = read_buf[0];
                                     let msg_type = read_buf[1];
@@ -699,14 +743,8 @@ impl YamuxSession {
                                     if (flags & YAMUX_FLAG_SYN) != 0 && stream_id != 0 && !streams.contains_key(&stream_id) {
                                         if let Some(ref acc_tx) = accept_tx {
                                             let (data_tx, data_rx) = mpsc::unbounded_channel();
-                                            let shared = Arc::new(YamuxStreamShared {
-                                                send_window: AtomicU32::new(YAMUX_INITIAL_WINDOW),
-                                                pending_window_ack: AtomicU32::new(0),
-                                                send_notify: Notify::new(),
-                                                peer_closed: AtomicBool::new(false),
-                                                reset: AtomicBool::new(false),
-                                            });
-                                            streams.insert(stream_id, (data_tx, shared.clone()));
+                                            let shared = Arc::new(YamuxStreamShared::new());
+                                            streams.insert(stream_id, (Some(data_tx), shared.clone()));
                                             // Send ACK
                                             let _ = frame_tx_reader.send(YamuxFrame {
                                                 msg_type: YAMUX_TYPE_WINDOW_UPDATE,
@@ -742,14 +780,16 @@ impl YamuxSession {
                                     match msg_type {
                                         YAMUX_TYPE_DATA | YAMUX_TYPE_WINDOW_UPDATE => {
                                             let mut remove_stream = false;
-                                            if let Some((data_tx, shared)) = streams.get(&stream_id) {
+                                            if let Some((data_tx_opt, shared)) = streams.get_mut(&stream_id) {
                                                 if msg_type == YAMUX_TYPE_WINDOW_UPDATE && length > 0 {
                                                     shared.send_window.fetch_add(length, Ordering::Release);
-                                                    shared.send_notify.notify_waiters();
+                                                    shared.wake_sender();
                                                 }
                                                 if !payload.is_empty() {
                                                     let len = payload.len() as u32;
-                                                    let _ = data_tx.send(payload);
+                                                    if let Some(data_tx) = data_tx_opt.as_ref() {
+                                                        let _ = data_tx.send(payload);
+                                                    }
                                                     // Batch window updates until consumed bytes reach half the initial window (128 KB)
                                                     let prev_ack = shared
                                                         .pending_window_ack
@@ -770,13 +810,11 @@ impl YamuxSession {
                                                 }
                                                 if (flags & YAMUX_FLAG_FIN) != 0 {
                                                     shared.peer_closed.store(true, Ordering::Release);
-                                                    shared.send_notify.notify_waiters();
-                                                    remove_stream = true;
+                                                    // Close read side (EOF) while keeping entry for outbound WINDOW_UPDATEs
+                                                    *data_tx_opt = None;
                                                 }
                                                 if (flags & YAMUX_FLAG_RST) != 0 {
-                                                    shared.reset.store(true, Ordering::Release);
-                                                    shared.peer_closed.store(true, Ordering::Release);
-                                                    shared.send_notify.notify_waiters();
+                                                    shared.set_reset(format!("yamux peer sent RST on stream {}", stream_id));
                                                     remove_stream = true;
                                                 }
                                             }
@@ -796,10 +834,21 @@ impl YamuxSession {
                                             }
                                         }
                                         YAMUX_TYPE_GO_AWAY => {
+                                            let code_desc = match length {
+                                                0 => "normal",
+                                                1 => "protocol error",
+                                                2 => "internal error",
+                                                _ => "unknown",
+                                            };
+                                            close_reason = format!("yamux peer sent GO_AWAY (code={}: {})", length, code_desc);
+                                            go_away = true;
                                             break;
                                         }
                                         _ => {}
                                     }
+                                }
+                                if go_away {
+                                    break;
                                 }
                             }
                         }
@@ -807,11 +856,10 @@ impl YamuxSession {
                 }
             }
 
+            tracing::debug!(reason = %close_reason, "yamux session reader exited");
             alive_reader.store(false, Ordering::Relaxed);
             for (_, (_, shared)) in streams.drain() {
-                shared.reset.store(true, Ordering::Release);
-                shared.peer_closed.store(true, Ordering::Release);
-                shared.send_notify.notify_waiters();
+                shared.set_reset(close_reason.clone());
             }
         });
 
@@ -853,13 +901,7 @@ impl YamuxSession {
         }
         let stream_id = self.next_stream_id.fetch_add(2, Ordering::Relaxed);
         let (data_tx, data_rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(YamuxStreamShared {
-            send_window: AtomicU32::new(YAMUX_INITIAL_WINDOW),
-            pending_window_ack: AtomicU32::new(0),
-            send_notify: Notify::new(),
-            peer_closed: AtomicBool::new(false),
-            reset: AtomicBool::new(false),
-        });
+        let shared = Arc::new(YamuxStreamShared::new());
 
         self.ctrl_tx
             .send(YamuxControl::AddStream(stream_id, data_tx, shared.clone()))
@@ -943,9 +985,15 @@ impl AsyncRead for YamuxStream {
                 }
                 Poll::Ready(None) => {
                     if self.shared.reset.load(Ordering::Acquire) {
+                        let reason = self
+                            .shared
+                            .reset_reason
+                            .lock()
+                            .clone()
+                            .unwrap_or_else(|| "yamux stream reset".to_string());
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::ConnectionReset,
-                            "yamux stream reset",
+                            reason,
                         )));
                     }
                     return Poll::Ready(Ok(()));
@@ -959,20 +1007,71 @@ impl AsyncRead for YamuxStream {
 impl AsyncWrite for YamuxStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.write_Closed || self.shared.reset.load(Ordering::Acquire) {
+            let reason = self
+                .shared
+                .reset_reason
+                .lock()
+                .clone()
+                .unwrap_or_else(|| "yamux stream closed".to_string());
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "yamux stream closed",
+                reason,
             )));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
 
-        let chunk_len = std::cmp::min(buf.len(), 32768);
+        // Enforce Yamux per-stream send window so we never exceed the peer's
+        // receive window (which causes hashicorp/yamux to send GO_AWAY ProtocolError).
+        let chunk_len = loop {
+            if self.shared.reset.load(Ordering::Acquire) {
+                let reason = self
+                    .shared
+                    .reset_reason
+                    .lock()
+                    .clone()
+                    .unwrap_or_else(|| "yamux stream reset".to_string());
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    reason,
+                )));
+            }
+            let avail = self.shared.send_window.load(Ordering::Acquire);
+            if avail > 0 {
+                let to_send = std::cmp::min(buf.len(), std::cmp::min(32768, avail as usize));
+                if self
+                    .shared
+                    .send_window
+                    .compare_exchange_weak(
+                        avail,
+                        avail - to_send as u32,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    break to_send;
+                }
+                continue;
+            }
+
+            // Send window is exhausted: register waker and re-check to avoid lost wakeup.
+            {
+                let mut waker_slot = self.shared.send_waker.lock();
+                *waker_slot = Some(cx.waker().clone());
+            }
+            if self.shared.send_window.load(Ordering::Acquire) == 0
+                && !self.shared.reset.load(Ordering::Acquire)
+            {
+                return Poll::Pending;
+            }
+        };
+
         let data = Bytes::copy_from_slice(&buf[..chunk_len]);
 
         let flags = if !self.syn_sent {
@@ -981,13 +1080,6 @@ impl AsyncWrite for YamuxStream {
         } else {
             0
         };
-
-        // Decrement send window saturatingly (optimistic non-blocking send into channel)
-        let _ = self.shared.send_window.fetch_update(
-            Ordering::AcqRel,
-            Ordering::Acquire,
-            |w| Some(w.saturating_sub(chunk_len as u32)),
-        );
 
         self.frame_tx
             .send(YamuxFrame {
@@ -1480,6 +1572,8 @@ pub fn start_frpc_clients(
                 pool_misses: 0,
                 active_work_conns: 0,
                 total_work_conns: 0,
+                disconnect_count: 0,
+                last_login_at: None,
                 run_id: None,
                 server_version: None,
                 last_error: None,
@@ -1569,6 +1663,7 @@ async fn run_frpc_server_loop(
                     break;
                 }
                 let err_str = e.to_string();
+                counters.disconnect_count.fetch_add(1, Ordering::Relaxed);
                 update_frpc_server_status(&pool, &server_cfg.name, |s| {
                     s.connected = false;
                     s.last_error = Some(err_str);
@@ -1652,6 +1747,7 @@ async fn run_frpc_session(
     let run_id = login_resp.run_id.clone();
     update_frpc_server_status(pool, &server_cfg.name, |s| {
         s.connected = true;
+        s.last_login_at = Some(chrono::Utc::now());
         s.run_id = Some(login_resp.run_id.clone());
         s.server_version = if login_resp.version.is_empty() {
             None
@@ -2239,5 +2335,33 @@ mod tests {
             out.push(one[0]);
         }
         assert_eq!(out.as_slice(), sample);
+    }
+
+    #[tokio::test]
+    async fn test_yamux_flow_control_large_transfer() {
+        let (c_conn, s_conn) = tokio::io::duplex(65536);
+        let client_sess = YamuxSession::client(c_conn);
+        let (_server_sess, mut accept_rx) = YamuxSession::server(s_conn);
+
+        let mut c_stream = client_sess.open_stream().unwrap();
+        let mut s_stream = accept_rx.recv().await.unwrap();
+
+        // Transfer 1 MB (4x the 256 KB initial window) to exercise send_window
+        // backpressure and WINDOW_UPDATE replenishment.
+        let total = 1024 * 1024usize;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+
+        let writer = tokio::spawn(async move {
+            c_stream.write_all(&payload).await.unwrap();
+            c_stream.shutdown().await.unwrap();
+        });
+
+        let mut received = Vec::with_capacity(total);
+        s_stream.read_to_end(&mut received).await.unwrap();
+        writer.await.unwrap();
+
+        assert_eq!(received.len(), total);
+        assert_eq!(received, expected);
     }
 }
